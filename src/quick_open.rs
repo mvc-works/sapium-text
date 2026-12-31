@@ -44,6 +44,95 @@ pub struct DirCandidate {
     pub source: DirSource,
 }
 
+#[derive(Debug, Clone)]
+pub struct TreeNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub children: Vec<TreeNode>,
+    pub truncated_children: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirTree {
+    pub nodes: Vec<TreeNode>,
+    pub truncated_top: usize,
+}
+
+/// Scan up to 2 levels of `root` for the sidebar directory tree.
+/// Skips dotfiles and noisy build directories, sorts folders before files,
+/// and caps entries per level with overflow counts.
+pub fn scan_dir_tree(root: &Path, max_top: usize, max_children: usize) -> DirTree {
+    fn read_level(dir: &Path) -> Vec<(String, PathBuf, bool)> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir();
+            if is_dir && IGNORED_DIRS.contains(&name) {
+                continue;
+            }
+            if is_dir || ft.is_file() {
+                items.push((name.to_string(), path, is_dir));
+            }
+        }
+        items.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        items
+    }
+
+    let top_items = read_level(root);
+    let truncated_top = top_items.len().saturating_sub(max_top);
+    let mut nodes = Vec::new();
+
+    for (name, path, is_dir) in top_items.into_iter().take(max_top) {
+        let (children, truncated_children) = if is_dir {
+            let sub = read_level(&path);
+            let trunc = sub.len().saturating_sub(max_children);
+            let child_nodes = sub
+                .into_iter()
+                .take(max_children)
+                .map(|(cname, cpath, cis_dir)| TreeNode {
+                    name: cname,
+                    path: cpath,
+                    is_dir: cis_dir,
+                    children: Vec::new(),
+                    truncated_children: 0,
+                })
+                .collect();
+            (child_nodes, trunc)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        nodes.push(TreeNode {
+            name,
+            path,
+            is_dir,
+            children,
+            truncated_children,
+        });
+    }
+
+    DirTree {
+        nodes,
+        truncated_top,
+    }
+}
+
 /// Non-recursive first-level file listing of `root` for `Cmd+P` Quick Open.
 pub fn scan_directory_files(root: &Path, max_files: usize) -> Vec<QuickFileEntry> {
     let mut results = Vec::new();
