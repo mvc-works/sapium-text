@@ -39,15 +39,24 @@ Coordinate conventions:
 
 ## Command Reference
 
-All `buf` subcommands accept `--json` for structured machine-readable output and exit with code `0` on success or `1` on error.
+All `buf` and `workspace` subcommands accept `--json` for structured machine-readable output and exit with code `0` on success or `1` on error.
+By default, all `buf` commands target the **currently active Workspace** (the active top-bar workspace) and its open buffers.
 
-### 1. List Open Buffers
+### 0. Inspect Active Workspace & Selection Context
+
+```bash
+sapium workspace [--json]
+```
+
+Returns the active workspace name & root directory, the active buffer (including cursor position and `selection` range + `selection.text`), all open buffers in the active workspace, and the list of all top-bar workspaces.
+
+### 1. List Open Buffers (Active Workspace)
 
 ```bash
 sapium buf list [--json]
 ```
 
-Returns all open tabs with `id`, `active`, `title`, `path`, `dirty`, `lines`, `chars`, `bytes`, `cursor`, and `selection`.
+Returns all open tabs in the active workspace with `id`, `active`, `title`, `path`, `dirty`, `lines`, `chars`, `bytes`, `cursor`, and `selection`.
 
 ### 2. Inspect a Buffer
 

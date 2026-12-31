@@ -11,17 +11,20 @@ Designed to keep Sublime Text's best traits—instant startup, low memory footpr
   - **Markdown** (`.md`, `.markdown`, `.mdx`): Centered reading mode, clickable task checkboxes synced back to source (undoable with `⌘Z`), heading outline (`TOC`), CJK + Latin word count, and formatting shortcuts.
   - **Calcit Snapshot Viewer** (`.cirru`): Auto-detects Calcit snapshot files (`:package` + `:files`) and renders `ENTRIES` multi-level expandable call trees, `NAMESPACES`, horizontal multi-panel code stack, authentic `calcit-viewer` Cirru layout & colors, dashed-underlined clickable symbol links, and jitter-free expression/leaf click selection. Plain `.cirru` files reuse the same Cirru layout component.
   - **Other file types**: Pure `Buffer` editing mode (no accidental preview).
-- **Quick Open & Pinned Directories**:
-  - `⌘P`: First-level non-recursive file jump (hides dotfiles unless `.` is typed); typing `/` switches to **Folders-only** segment matching with live path completion (`~/...`, `../...`, `/...`).
-  - Always-on left **Pinned Directories** sidebar (`⌘\` to toggle) with `↑ Up`, `Browse…`, and persistent bookmarks (`~/.config/sapium-text/bookmarks.json`, also remembers last working directory, theme, and soft-wrap).
+- **Workspaces & 2-Level Directory Sidebar**:
+  - **Top Bar = Workspaces**: Each top-bar workspace is anchored to its own root directory and isolates its own open buffers, directory tree, preview state, and Tasks rail (`+` adds a new workspace; `★` pins/unpins it in `~/.config/sapium-text/bookmarks.json`).
+  - **Left Sidebar (`⌘\`)**: VS Code-style **Open Buffers** list above a **2-level Directory Tree** anchored to the workspace root (expanding a folder folds siblings to keep focus; overflow entries show `… +N more`).
+  - **Quick Open (`⌘P`)**: First-level non-recursive file jump (hides dotfiles unless `.` is typed); typing `/` switches to **Folders-only** segment matching with live path completion (`~/...`, `../...`, `/...`).
 - **Single-Window + Standalone `--wait` Mode**:
   - Normal launches reuse the single main window over Unix Domain Socket IPC.
   - `sapium --wait <file>` opens a dedicated, minimal **buffer-only** temporary window (`EDITOR="sapium --wait"`) and exits immediately when closed.
-- **Built-in AI Chat (`⌘L`) & Inline `/RUN`**:
-  - Drives local Antigravity (`agy`) via `--output-format stream-json` with model selector (`agy models`) and live buffer editing (`⌘Z` undoable).
-  - Prefix any prompt with `/RUN <cmd>` to execute shell commands in the current directory—collapsed into a top status card showing tail logs, with one-click **Buffer** (open full output as a tab) and **Insert**.
-- **Programmable Live Buffer CLI & Auto-Reload**:
-  - `sapium buf ...`, `sapium chat ...`, `sapium skill` (embedded AI Agent reference, zero global skill pollution), and `sapium log-path` (rotating logs at `~/Library/Logs/SapiumText/sapium-text.log`).
+- **Built-in Interaction & Tasks Rail (`⌘L`)**:
+  - Full-height right rail with a 2-row monospace composer (auto-grows 1–6 lines, `Enter` to send, `Shift+Enter` for newline), grouped base model selector + separate `Low`/`Med`/`High` effort toggle (default `Med`), and **native macOS Voice Dictation** (`sapium-dictate`, on-device `SFSpeechRecognizer`, continuous append-only across pauses).
+  - Plain text dispatches an AI task via local Antigravity (`agy` `--output-format stream-json`) with automatic active workspace, selection, and open-buffers context (`⌘Z` undoable live edits).
+  - Prefix any input with `$ <cmd>` to execute shell commands in the active workspace's root directory.
+  - Both AI and shell runs appear as unified task cards showing tail logs; click any card to open its full output as a live-synced `.md` buffer (supporting both Buffer & Preview views) or **Insert** into the active buffer.
+- **Programmable Live Buffer & Workspace CLI + Auto-Reload**:
+  - `sapium workspace [--json]`, `sapium buf ...`, `sapium chat ...`, `sapium skill` (embedded AI Agent reference, zero global skill pollution), and `sapium log-path` (rotating logs at `~/Library/Logs/SapiumText/sapium-text.log`).
   - Automatically reloads open files changed on disk when the buffer has no unsaved edits.
 
 ## Keyboard Shortcuts (macOS)
@@ -31,8 +34,8 @@ Designed to keep Sublime Text's best traits—instant startup, low memory footpr
 | Quick Open (Files / `/` for Folders) | `⌘P` |
 | Command Palette | `⌘⇧P` |
 | Toggle Preview (Markdown / Calcit) | `⌘⇧V` |
-| Toggle Pinned Directories Sidebar | `⌘\` |
-| Toggle AI Chat (`agy` & `/RUN <cmd>`) | `⌘L` |
+| Toggle Sidebar (Open Buffers & Directory Tree) | `⌘\` |
+| Toggle Interaction & Tasks (`AI` / `$ <cmd>`) | `⌘L` |
 | Toggle Markdown Outline (TOC) | `⌘⇧O` |
 | Copy Buffer Coordinates (for AI Agent) | `⌘⇧C` |
 | Keyboard Shortcuts Reference | `⌘/` |
@@ -77,13 +80,16 @@ sapium --wait commit-msg.md
 # Print the embedded AI Agent SKILL / CLI reference on demand
 sapium skill
 
-# Inspect and edit live buffers from terminal or local AI Agents
+# Inspect the active workspace (root dir, active buffer, selection, and open buffers)
+sapium workspace --json
+
+# Inspect and edit live buffers in the active workspace
 sapium buf list --json
 sapium buf read 1 --lines 1:20
 sapium buf replace 1 --selection --stdin < edited.md
 
-# Trigger or inspect the built-in agy chat panel
-sapium chat send "Align the Markdown table in buf:1" --model gemini-4-neon-low
+# Trigger or inspect the built-in Tasks rail
+sapium chat send "Align the Markdown table in buf:1" --model gemini-4-neon-medium
 sapium chat status
 
 # Print rotating log path
