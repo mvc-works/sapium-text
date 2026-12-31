@@ -38,6 +38,15 @@ echo "==> Assembling $APP_DIR..."
 cp "$ROOT_DIR/target/release/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
 chmod +x "$MACOS_DIR/$BIN_NAME"
 
+if [ -f "$ROOT_DIR/helpers/sapium-dictate.swift" ] && command -v swiftc >/dev/null 2>&1; then
+  echo "==> Building sapium-dictate speech helper..."
+  ARCH="$(uname -m)"
+  swiftc -O -target "${ARCH}-apple-macosx${MIN_MACOS}" \
+    "$ROOT_DIR/helpers/sapium-dictate.swift" \
+    -o "$MACOS_DIR/sapium-dictate"
+  chmod +x "$MACOS_DIR/sapium-dictate"
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -65,6 +74,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Sapium Text uses the microphone for voice dictation in the Tasks composer.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Sapium Text uses macOS Speech Recognition to transcribe your voice into text.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
