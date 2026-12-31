@@ -1,60 +1,45 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::*;
 use crate::ai_chat::{
-    ChatEvent, ChatMessage, ChatRole, ModelOption, RunningChat, build_agent_prompt, default_models,
-    fetch_agy_models_async, spawn_agy_turn,
+    AgentContext, ChatEvent, ModelEffort, ModelGroup, ModelOption, RunningChat, build_agent_prompt,
+    default_models, fetch_agy_models_async, group_models, spawn_agy_turn,
 };
 use crate::bookmarks::{DirectoryBookmarks, dir_basename, short_dir_label};
 use crate::cirru_view::CalcitViewerView;
 use crate::ipc::{
     BufferMeta, ChatMessageDto, ChatStatusDto, CursorCoord, IncomingIpc, InsertPosition,
     IpcRequest, IpcResponse, ReplaceTarget, RpcResponder, SelectionCoord, WaitHandle,
-    byte_offset_to_line_col, line_range_to_byte_range,
+    WorkspaceInfoDto, WorkspaceSummaryDto, byte_offset_to_line_col, line_range_to_byte_range,
 };
 use crate::logger;
 use crate::markdown_view::{compute_stats, render_markdown_preview};
 use crate::quick_open::{
-    DirCandidate, DirSource, QuickFileEntry, collect_directory_candidates,
-    filter_dirs_by_slash_query, resolve_dir_target, scan_directory_files,
+    DirCandidate, DirSource, DirTree, QuickFileEntry, collect_directory_candidates,
+    filter_dirs_by_slash_query, resolve_dir_target, scan_dir_tree, scan_directory_files,
 };
 use crate::shell_runner::{RunningShell, ShellEvent, spawn_shell_command};
+use crate::voice::{RunningVoice, VoiceEvent, spawn_voice_dictation};
 
 const WELCOME_MARKDOWN: &str = r#"# Sapium Text
 
-Fast GPU-accelerated text & Markdown editor built with **GPUI**.
+Fast, quiet, GPU-accelerated editor.
 
-## Quick Shortcuts
-
-| Action | Shortcut |
-| :--- | :--- |
-| Command Palette | `⌘⇧P` or `⌘P` |
-| Toggle Split Preview | `⌘⇧V` |
-| Cycle Layout (Split / Preview / Editor) | `⌘⇧M` |
-| Toggle Outline | `⌘⇧O` |
-| Bold / Italic / Code | `⌘B` / `⌘I` / `⌘E` |
-| Save / Open / New | `⌘S` / `⌘O` / `⌘N` |
-
-## Interactive Checklist
-
-Click checkboxes right inside the preview pane — they sync back to the source with full Undo (`⌘Z`) support:
-
-- [x] GPU-accelerated text rendering & low memory footprint
-- [x] Resizable Markdown split view + full-width reading mode
-- [x] `--wait` CLI mode for terminal integration
-- [ ] `calcit.cirru` dedicated viewer refinement
-- [ ] AI text actions & local tool execution
-
-> Tip: Use `sapium --wait notes.md` from your terminal to block until you close the tab.
+- `⌘P` — Open file (`/` to jump folders)
+- `⌘⇧P` — Command palette
+- `⌘⇧V` — Toggle preview (Markdown & `.cirru`)
+- `⌘L` — Tasks & Interaction (AI or `$ <cmd>`)
+- `⌘/` — All shortcuts
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,13 +49,6 @@ pub enum LayoutMode {
 }
 
 impl LayoutMode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Buffer => "Buffer",
-            Self::Preview => "Preview",
-        }
-    }
-
     fn toggled(self) -> Self {
         match self {
             Self::Buffer => Self::Preview,
@@ -151,16 +129,52 @@ fn is_markdown_tab(path: Option<&Path>, title: &str) -> bool {
     )
 }
 
-struct RunCardState {
-    command: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Ai,
+    Run,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskStatus {
+    Running,
+    Done(i32),
+    Failed,
+}
+
+struct InteractionTask {
+    id: u64,
+    kind: TaskKind,
+    title: String,
     cwd: PathBuf,
+    model: Option<String>,
     output: String,
-    exit_code: Option<i32>,
-    running: Option<RunningShell>,
+    live_status: Option<String>,
+    status: TaskStatus,
+    ai_runner: Option<RunningChat>,
+    shell_runner: Option<RunningShell>,
     output_tab_id: Option<u64>,
 }
 
-impl RunCardState {
+impl InteractionTask {
+    fn is_running(&self) -> bool {
+        matches!(self.status, TaskStatus::Running)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(r) = self.ai_runner.take() {
+            r.cancel();
+        }
+        if let Some(r) = self.shell_runner.take() {
+            r.cancel();
+        }
+        if self.is_running() {
+            self.status = TaskStatus::Done(130);
+            self.live_status = None;
+            self.output.push_str("\n[stopped]\n");
+        }
+    }
+
     fn tail_preview(&self, max_lines: usize) -> String {
         let lines: Vec<&str> = self
             .output
@@ -168,19 +182,98 @@ impl RunCardState {
             .filter(|l| !l.trim().is_empty())
             .collect();
         if lines.is_empty() {
-            return if self.running.is_some() {
-                "Running...".into()
-            } else {
-                "(no output)".into()
-            };
+            return self
+                .live_status
+                .clone()
+                .unwrap_or_else(|| {
+                    if self.is_running() {
+                        "Running…".into()
+                    } else {
+                        "(no output)".into()
+                    }
+                });
         }
         let start = lines.len().saturating_sub(max_lines);
         lines[start..].join("\n")
+    }
+
+    /// Format the full task record as structured Markdown so opening it as a buffer
+    /// gives both raw text (`Buffer`) and structured (`Preview`) views automatically.
+    fn to_markdown_document(&self) -> String {
+        let kind_label = match self.kind {
+            TaskKind::Ai => "AI Task",
+            TaskKind::Run => "Command Task",
+        };
+        let status_label = match self.status {
+            TaskStatus::Running => "Running".to_string(),
+            TaskStatus::Done(0) => "Completed (0)".to_string(),
+            TaskStatus::Done(code) => format!("Exited ({code})"),
+            TaskStatus::Failed => "Failed".to_string(),
+        };
+        let mut meta = format!(
+            "# {kind_label} #{}\n\n- **Status**: {status_label}\n- **Directory**: `{}`\n",
+            self.id,
+            short_dir_label(&self.cwd)
+        );
+        if let Some(m) = &self.model {
+            meta.push_str(&format!("- **Model**: `{m}`\n"));
+        }
+        match self.kind {
+            TaskKind::Ai => {
+                meta.push_str(&format!(
+                    "\n## Prompt\n\n{}\n\n## Response\n\n{}\n",
+                    self.title, self.output
+                ));
+            }
+            TaskKind::Run => {
+                meta.push_str(&format!(
+                    "\n## Command\n\n```sh\n{}\n```\n\n## Output\n\n```\n{}\n```\n",
+                    self.title, self.output
+                ));
+            }
+        }
+        meta
+    }
+
+    fn buffer_title(&self) -> String {
+        let prefix = match self.kind {
+            TaskKind::Ai => "ai",
+            TaskKind::Run => "run",
+        };
+        format!("{prefix}-{}.md", self.id)
+    }
+}
+
+struct WorkspaceSpace {
+    root_dir: PathBuf,
+    tabs: Vec<TabDoc>,
+    active_tab: usize,
+    layout: LayoutMode,
+    dir_tree: DirTree,
+    collapsed_dirs: HashSet<PathBuf>,
+    tasks: Vec<InteractionTask>,
+    ai_conversation_id: Option<String>,
+}
+
+impl WorkspaceSpace {
+    fn new_empty(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            tabs: Vec::new(),
+            active_tab: 0,
+            layout: LayoutMode::Buffer,
+            dir_tree: DirTree::default(),
+            collapsed_dirs: HashSet::new(),
+            tasks: Vec::new(),
+            ai_conversation_id: None,
+        }
     }
 }
 
 pub struct Workspace {
     wait_mode: bool,
+    spaces: Vec<WorkspaceSpace>,
+    active_space: usize,
     tabs: Vec<TabDoc>,
     active_tab: usize,
     next_tab_id: u64,
@@ -193,6 +286,8 @@ pub struct Workspace {
     command_state: Entity<CommandState>,
     working_dir: PathBuf,
     bookmarks: DirectoryBookmarks,
+    dir_tree: DirTree,
+    collapsed_dirs: HashSet<PathBuf>,
     sidebar_open: bool,
     quick_open_open: bool,
     quick_open_state: Entity<CommandState>,
@@ -200,17 +295,22 @@ pub struct Workspace {
     quick_files: Vec<QuickFileEntry>,
     quick_dir_pool: Vec<DirCandidate>,
     quick_dir_matches: Vec<DirCandidate>,
-    run_card: Option<RunCardState>,
+    tasks: Vec<InteractionTask>,
+    next_task_id: u64,
     ai_chat_open: bool,
-    ai_input: Entity<InputState>,
-    ai_messages: Vec<ChatMessage>,
-    ai_running: Option<RunningChat>,
+    ai_input: Entity<TextareaState>,
     ai_conversation_id: Option<String>,
-    ai_live_status: Option<String>,
     ai_models: Vec<ModelOption>,
+    ai_model_groups: Vec<ModelGroup>,
+    ai_selected_base_model: String,
+    ai_model_effort: ModelEffort,
     ai_selected_model: String,
     ai_model_picker_open: bool,
+    ai_effort_picker_open: bool,
     ai_models_rx: Option<mpsc::Receiver<Vec<ModelOption>>>,
+    voice_running: Option<RunningVoice>,
+    voice_base_text: String,
+    voice_last_partial: String,
     _ai_input_sub: Subscription,
     focus_handle: FocusHandle,
     status_message: Option<SharedString>,
@@ -249,8 +349,11 @@ impl Workspace {
         let command_state = cx.new(|cx| CommandState::new(window, cx));
         let quick_open_state = cx.new(|cx| CommandState::new(window, cx));
         let ai_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Ask Antigravity, or `/RUN <cmd>` to execute...")
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .placeholder("Type or dictate for AI, or `$ <cmd>`…")
         });
         let ai_input_sub = cx.subscribe_in(&ai_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -291,8 +394,48 @@ impl Workspace {
             Some(fetch_agy_models_async())
         };
 
+        let canonical_working = std::fs::canonicalize(&working_dir).unwrap_or(working_dir);
+        let dir_tree = if wait_mode {
+            DirTree::default()
+        } else {
+            scan_dir_tree(&canonical_working, 24, 10)
+        };
+
+        let mut spaces: Vec<WorkspaceSpace> = Vec::new();
+        let mut active_space = 0usize;
+        if !wait_mode {
+            for pinned_dir in &bookmarks.pinned {
+                let canon = std::fs::canonicalize(pinned_dir).unwrap_or_else(|_| pinned_dir.clone());
+                if !spaces.iter().any(|s| s.root_dir == canon) {
+                    spaces.push(WorkspaceSpace::new_empty(canon));
+                }
+            }
+            if let Some(pos) = spaces.iter().position(|s| s.root_dir == canonical_working) {
+                active_space = pos;
+            } else {
+                spaces.push(WorkspaceSpace::new_empty(canonical_working.clone()));
+                active_space = spaces.len() - 1;
+            }
+        } else {
+            spaces.push(WorkspaceSpace::new_empty(canonical_working.clone()));
+        }
+
+        let initial_models = default_models();
+        let initial_groups = group_models(&initial_models);
+        let initial_base = initial_groups
+            .first()
+            .map(|g| g.base_label.clone())
+            .unwrap_or_else(|| "Gemini Neon".into());
+        let initial_effort = ModelEffort::Medium;
+        let initial_model_id = initial_groups
+            .first()
+            .map(|g| g.resolve_id(initial_effort))
+            .unwrap_or_else(|| "gemini-4-neon-medium".into());
+
         let mut ws = Self {
             wait_mode,
+            spaces,
+            active_space,
             tabs: Vec::new(),
             active_tab: 0,
             next_tab_id: 1,
@@ -303,8 +446,10 @@ impl Workspace {
             palette_open: false,
             shortcuts_open: false,
             command_state,
-            working_dir,
+            working_dir: canonical_working,
             bookmarks,
+            dir_tree,
+            collapsed_dirs: HashSet::new(),
             sidebar_open: !wait_mode,
             quick_open_open: false,
             quick_open_state,
@@ -312,17 +457,22 @@ impl Workspace {
             quick_files: Vec::new(),
             quick_dir_pool: Vec::new(),
             quick_dir_matches: Vec::new(),
-            run_card: None,
-            ai_chat_open: false,
+            tasks: Vec::new(),
+            next_task_id: 1,
+            ai_chat_open: !wait_mode,
             ai_input,
-            ai_messages: Vec::new(),
-            ai_running: None,
             ai_conversation_id: None,
-            ai_live_status: None,
-            ai_models: default_models(),
-            ai_selected_model: "gemini-4-neon-low".into(),
+            ai_models: initial_models,
+            ai_model_groups: initial_groups,
+            ai_selected_base_model: initial_base,
+            ai_model_effort: initial_effort,
+            ai_selected_model: initial_model_id,
             ai_model_picker_open: false,
+            ai_effort_picker_open: false,
             ai_models_rx,
+            voice_running: None,
+            voice_base_text: String::new(),
+            voice_last_partial: String::new(),
             _ai_input_sub: ai_input_sub,
             focus_handle,
             status_message: None,
@@ -340,7 +490,7 @@ impl Workspace {
             }
         }
 
-        // Poll IPC channel + running AI chat / /RUN streams every 50ms,
+        // Poll IPC channel + running AI / shell task streams every 50ms,
         // and check open files for external disk changes every 500ms.
         let weak_self = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -376,8 +526,8 @@ impl Workspace {
                                         }
                                     }
                                 }
-                                this.poll_ai_chat(cx);
-                                this.poll_run_card(window, cx);
+                                this.poll_tasks(window, cx);
+                                this.poll_voice(window, cx);
                                 if check_disk {
                                     this.poll_disk_changes(window, cx);
                                 }
@@ -500,6 +650,7 @@ impl Workspace {
         logger::info("ipc", format!("RPC request: {:?}", std::mem::discriminant(&request)));
         let response = match request {
             IpcRequest::Open { .. } => IpcResponse::err("Unexpected Open in RPC handler"),
+            IpcRequest::WorkspaceInfo => IpcResponse::ok_workspace(self.workspace_info_dto(cx)),
             IpcRequest::ListBuffers => {
                 let list = (0..self.tabs.len())
                     .map(|idx| self.tab_meta(idx, cx))
@@ -656,10 +807,8 @@ impl Workspace {
             IpcRequest::ChatSend { prompt, model } => {
                 if let Some(cmd) = strip_run_prefix(&prompt) {
                     self.ai_chat_open = true;
-                    self.start_run_command(cmd.to_string(), cx);
+                    self.start_run_task(cmd.to_string(), cx);
                     IpcResponse::ok_chat(self.chat_status_dto())
-                } else if self.ai_running.is_some() {
-                    IpcResponse::err("AI chat is already running; stop it first")
                 } else if prompt.trim().is_empty() {
                     IpcResponse::err("Prompt cannot be empty")
                 } else {
@@ -669,17 +818,17 @@ impl Workspace {
                     {
                         self.ai_selected_model = m;
                     }
-                    self.start_ai_prompt(prompt, cx);
+                    self.start_ai_task(prompt, cx);
                     IpcResponse::ok_chat(self.chat_status_dto())
                 }
             }
             IpcRequest::ChatStatus => IpcResponse::ok_chat(self.chat_status_dto()),
             IpcRequest::ChatStop => {
-                self.stop_ai_chat(cx);
+                self.stop_all_tasks(cx);
                 IpcResponse::ok_chat(self.chat_status_dto())
             }
             IpcRequest::ChatClear => {
-                self.clear_ai_chat(cx);
+                self.clear_tasks(cx);
                 IpcResponse::ok_chat(self.chat_status_dto())
             }
         };
@@ -1080,6 +1229,10 @@ impl Workspace {
             self.ai_model_picker_open = false;
             dismissed = true;
         }
+        if self.ai_effort_picker_open {
+            self.ai_effort_picker_open = false;
+            dismissed = true;
+        }
         if dismissed {
             self.focus_active_editor(window, cx);
             cx.notify();
@@ -1121,12 +1274,130 @@ impl Workspace {
 
     fn switch_working_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let old_dir = self.working_dir.clone();
         self.working_dir = canonical.clone();
+        if let Some(space) = self.spaces.get_mut(self.active_space) {
+            space.root_dir = canonical.clone();
+        }
+        // If the old root was pinned, update the pin to the new root so the bookmark follows it.
+        if old_dir != canonical && self.bookmarks.is_pinned(&old_dir) {
+            self.bookmarks.remove_pin(&old_dir);
+            if !self.bookmarks.is_pinned(&canonical) {
+                self.bookmarks.toggle_pin(&canonical);
+            }
+        }
         self.bookmarks.record_visit(&canonical);
+        self.dir_tree = scan_dir_tree(&canonical, 24, 10);
+        self.collapsed_dirs.clear();
         self.quick_files = scan_directory_files(&canonical, 2000);
         self.quick_dir_pool = collect_directory_candidates(&canonical, &self.bookmarks, 400);
         self.quick_dir_matches = self.quick_dir_pool.clone();
-        self.set_status(format!("Folder: {}", short_dir_label(&canonical)), cx);
+        self.set_status(format!("Workspace root: {}", short_dir_label(&canonical)), cx);
+    }
+
+    fn switch_to_space(&mut self, target_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if target_idx == self.active_space || target_idx >= self.spaces.len() {
+            return;
+        }
+        // Save active workspace fields back into its Bookmark slot.
+        if let Some(cur) = self.spaces.get_mut(self.active_space) {
+            cur.root_dir = self.working_dir.clone();
+            cur.tabs = std::mem::take(&mut self.tabs);
+            cur.active_tab = self.active_tab;
+            cur.layout = self.layout;
+            cur.dir_tree = std::mem::take(&mut self.dir_tree);
+            cur.collapsed_dirs = std::mem::take(&mut self.collapsed_dirs);
+            cur.tasks = std::mem::take(&mut self.tasks);
+            cur.ai_conversation_id = self.ai_conversation_id.take();
+        }
+
+        // Load target Bookmark slot into active workspace fields.
+        self.active_space = target_idx;
+        let target = &mut self.spaces[target_idx];
+        let next_root = target.root_dir.clone();
+        self.working_dir = next_root.clone();
+        self.tabs = std::mem::take(&mut target.tabs);
+        self.active_tab = target.active_tab;
+        self.layout = target.layout;
+        self.dir_tree = std::mem::take(&mut target.dir_tree);
+        self.collapsed_dirs = std::mem::take(&mut target.collapsed_dirs);
+        self.tasks = std::mem::take(&mut target.tasks);
+        self.ai_conversation_id = target.ai_conversation_id.take();
+
+        if self.dir_tree.nodes.is_empty() {
+            self.dir_tree = scan_dir_tree(&next_root, 24, 10);
+        }
+        if self.tabs.is_empty() {
+            self.open_untitled_with_content("untitled.md", "", window, cx);
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+
+        self.bookmarks.record_visit(&next_root);
+        self.quick_files = scan_directory_files(&next_root, 2000);
+        self.quick_dir_pool = collect_directory_candidates(&next_root, &self.bookmarks, 400);
+        self.quick_dir_matches = self.quick_dir_pool.clone();
+        self.ensure_valid_layout_for_active_tab(cx);
+        self.focus_active_editor(window, cx);
+        self.set_status(format!("Workspace: {}", short_dir_label(&next_root)), cx);
+    }
+
+    fn add_new_bookmark_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.quick_open_open = false;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("New Workspace — Choose Root Folder".into()),
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = cx.update(|window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+                            if !this.bookmarks.is_pinned(&canonical) {
+                                this.bookmarks.toggle_pin(&canonical);
+                            }
+                            if let Some(existing) = this
+                                .spaces
+                                .iter()
+                                .position(|s| s.root_dir == canonical)
+                            {
+                                this.switch_to_space(existing, window, cx);
+                            } else {
+                                this.spaces.push(WorkspaceSpace::new_empty(canonical));
+                                let new_idx = this.spaces.len() - 1;
+                                this.switch_to_space(new_idx, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn unpin_space_at(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(dir) = self.spaces.get(idx).map(|s| s.root_dir.clone()) else {
+            return;
+        };
+        self.bookmarks.remove_pin(&dir);
+        // Active bookmark stays open as an unpinned workspace; inactive unpinned bookmarks
+        // are removed from the top bar so they don't pile up.
+        if idx != self.active_space && self.spaces.len() > 1 {
+            self.spaces.remove(idx);
+            if idx < self.active_space {
+                self.active_space -= 1;
+            }
+        }
+        self.set_status(format!("Unpinned {}", short_dir_label(&dir)), cx);
+        cx.notify();
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -1191,15 +1462,11 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = receiver.await
                 && let Some(dir) = paths.into_iter().next()
             {
-                let _ = cx.update(|window, cx| {
+                let _ = cx.update(|_window, cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
                             this.switch_working_dir(dir, cx);
-                            this.quick_open_open = true;
-                            this.quick_open_state.update(cx, |state, cx| {
-                                state.set_query("", window, cx);
-                                state.focus(window, cx);
-                            });
+                            this.sidebar_open = true;
                             cx.notify();
                         });
                     }
@@ -1209,13 +1476,20 @@ impl Workspace {
         .detach();
     }
 
-    fn start_run_command(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
+    fn has_running_task(&self) -> bool {
+        self.tasks.iter().any(|t| t.is_running())
+    }
+
+    fn start_run_task(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
         let cmd = raw_cmd.trim().to_string();
         if cmd.is_empty() {
             return;
         }
 
-        // Handle `/RUN cd <dir>` natively so working_dir & Cmd+P stay synced.
+        let id = self.next_task_id;
+        self.next_task_id += 1;
+
+        // Handle `$ cd <dir>` natively so working_dir & Cmd+P stay synced.
         if cmd == "cd" || cmd.starts_with("cd ") {
             let arg = cmd.strip_prefix("cd").unwrap_or("").trim();
             let target = if arg.is_empty() {
@@ -1230,61 +1504,193 @@ impl Workspace {
                 }
                 _ => (format!("cd: no such directory: {}\n", target.display()), 1),
             };
-            self.run_card = Some(RunCardState {
-                command: cmd,
+            self.tasks.push(InteractionTask {
+                id,
+                kind: TaskKind::Run,
+                title: cmd,
                 cwd: self.working_dir.clone(),
+                model: None,
                 output: out,
-                exit_code: Some(code),
-                running: None,
+                live_status: None,
+                status: TaskStatus::Done(code),
+                ai_runner: None,
+                shell_runner: None,
                 output_tab_id: None,
             });
             cx.notify();
             return;
         }
 
-        if let Some(prev) = self.run_card.as_mut()
-            && let Some(running) = prev.running.take()
-        {
-            running.cancel();
-        }
-
         let cwd = self.working_dir.clone();
         let running = spawn_shell_command(cmd.clone(), cwd.clone());
-        self.run_card = Some(RunCardState {
-            command: cmd,
+        self.tasks.push(InteractionTask {
+            id,
+            kind: TaskKind::Run,
+            title: cmd,
             cwd,
+            model: None,
             output: String::new(),
-            exit_code: None,
-            running: Some(running),
+            live_status: Some("Running…".into()),
+            status: TaskStatus::Running,
+            ai_runner: None,
+            shell_runner: Some(running),
             output_tab_id: None,
         });
         cx.notify();
     }
 
-    fn stop_run_card(&mut self, cx: &mut Context<Self>) {
-        if let Some(card) = self.run_card.as_mut()
-            && let Some(running) = card.running.take()
-        {
-            running.cancel();
-            card.output.push_str("\n[stopped]\n");
-            card.exit_code = Some(130);
+    fn workspace_info_dto(&self, cx: &App) -> WorkspaceInfoDto {
+        let open_buffers: Vec<BufferMeta> = (0..self.tabs.len())
+            .map(|i| self.tab_meta(i, cx))
+            .collect();
+        let active_buffer = open_buffers.get(self.active_tab).cloned();
+        let workspaces = self
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(idx, space)| {
+                let active = idx == self.active_space;
+                let dir = if active {
+                    &self.working_dir
+                } else {
+                    &space.root_dir
+                };
+                let count = if active {
+                    self.tabs.len()
+                } else {
+                    space.tabs.len()
+                };
+                WorkspaceSummaryDto {
+                    name: dir_basename(dir),
+                    root_dir: dir.display().to_string(),
+                    active,
+                    open_buffers: count,
+                }
+            })
+            .collect();
+
+        WorkspaceInfoDto {
+            name: dir_basename(&self.working_dir),
+            root_dir: self.working_dir.display().to_string(),
+            active_buffer,
+            open_buffers,
+            workspaces,
+        }
+    }
+
+    fn start_ai_task(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let coord = self
+            .format_active_coord(cx)
+            .unwrap_or_else(|| "buf:1".to_string());
+        let active_meta = self
+            .tabs
+            .get(self.active_tab)
+            .map(|_| self.tab_meta(self.active_tab, cx));
+        let active_title = active_meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| "untitled.md".to_string());
+        let active_file_path = active_meta.as_ref().and_then(|m| m.path.clone());
+        let selected_text = active_meta
+            .as_ref()
+            .filter(|m| m.selection.start_offset != m.selection.end_offset)
+            .map(|m| m.selection.text.clone());
+        let open_buffers: Vec<String> = (0..self.tabs.len())
+            .map(|i| {
+                let m = self.tab_meta(i, cx);
+                let marker = if m.active { "*" } else { " " };
+                let dirty = if m.dirty { " [dirty]" } else { "" };
+                let loc = m.path.as_deref().unwrap_or(&m.title);
+                format!("{marker} buf:{} {} ({loc}){dirty}", m.id, m.title)
+            })
+            .collect();
+        let cwd = self.working_dir.clone();
+        let exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "sapium".to_string());
+
+        let agent_ctx = AgentContext {
+            workspace_name: dir_basename(&self.working_dir),
+            workspace_root: self.working_dir.display().to_string(),
+            buffer_coord: coord,
+            active_title,
+            active_file_path,
+            selected_text,
+            open_buffers,
+            sapium_exe: exe_path,
+        };
+        let full_prompt = build_agent_prompt(&prompt, &agent_ctx);
+
+        let id = self.next_task_id;
+        self.next_task_id += 1;
+        let model = self.ai_selected_model.clone();
+        let running = spawn_agy_turn(
+            full_prompt,
+            Some(model.clone()),
+            self.ai_conversation_id.clone(),
+            Some(cwd.clone()),
+        );
+        self.tasks.push(InteractionTask {
+            id,
+            kind: TaskKind::Ai,
+            title: prompt,
+            cwd,
+            model: Some(model),
+            output: String::new(),
+            live_status: Some("Starting agy…".into()),
+            status: TaskStatus::Running,
+            ai_runner: Some(running),
+            shell_runner: None,
+            output_tab_id: None,
+        });
+        self.ai_model_picker_open = false;
+        self.set_status(format!("Started AI task #{id}"), cx);
+    }
+
+    fn stop_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            task.cancel();
+            self.set_status(format!("Stopped task #{task_id}"), cx);
+        }
+    }
+
+    fn stop_all_tasks(&mut self, cx: &mut Context<Self>) {
+        let mut stopped = false;
+        for task in &mut self.tasks {
+            if task.is_running() {
+                task.cancel();
+                stopped = true;
+            }
+        }
+        if stopped {
+            self.set_status("Stopped running tasks", cx);
+        }
+    }
+
+    fn remove_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) {
+            self.tasks[pos].cancel();
+            self.tasks.remove(pos);
             cx.notify();
         }
     }
 
-    fn open_run_card_as_buffer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(card) = self.run_card.as_ref() else {
+    fn clear_tasks(&mut self, cx: &mut Context<Self>) {
+        for task in &mut self.tasks {
+            task.cancel();
+        }
+        self.tasks.clear();
+        self.ai_conversation_id = None;
+        cx.notify();
+    }
+
+    fn open_task_as_buffer(&mut self, task_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
             return;
         };
-        let full_text = format!(
-            "$ {}\n# cwd: {}\n\n{}",
-            card.command,
-            short_dir_label(&card.cwd),
-            card.output
-        );
-        let existing_id = card.output_tab_id;
-        let cmd_short: String = card.command.chars().take(24).collect();
-        let title = format!("run: {cmd_short}");
+        let full_text = task.to_markdown_document();
+        let existing_id = task.output_tab_id;
+        let title = task.buffer_title();
 
         if let Some(tid) = existing_id
             && let Some(idx) = self.tabs.iter().position(|t| t.id == tid)
@@ -1301,69 +1707,198 @@ impl Workspace {
         }
 
         let tab_id = self.open_untitled_with_content(&title, &full_text, window, cx);
-        if let Some(card) = self.run_card.as_mut() {
-            card.output_tab_id = Some(tab_id);
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            task.output_tab_id = Some(tab_id);
         }
         cx.notify();
     }
 
-    fn insert_run_output_to_buffer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.run_card.as_ref().map(|c| c.output.clone()) else {
+    fn insert_task_output_to_buffer(
+        &mut self,
+        task_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.output.clone())
+        else {
             return;
         };
         if text.is_empty() {
             return;
         }
         self.insert_snippet(&text, window, cx);
-        self.set_status("Inserted command output into buffer", cx);
+        self.set_status(format!("Inserted task #{task_id} output"), cx);
     }
 
-    fn poll_run_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut finished: Option<i32> = None;
+    fn poll_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
-        let mut sync_tab: Option<(u64, String)> = None;
+        let mut sync_tabs: Vec<(u64, String)> = Vec::new();
+        let mut status_update: Option<String> = None;
 
-        if let Some(card) = self.run_card.as_mut() {
-            if let Some(running) = card.running.as_ref() {
+        if let Some(rx) = self.ai_models_rx.as_ref()
+            && let Ok(models) = rx.try_recv()
+        {
+            if !models.is_empty() {
+                let groups = group_models(&models);
+                if !groups
+                    .iter()
+                    .any(|g| g.base_label == self.ai_selected_base_model)
+                    && let Some(first) = groups.first()
+                {
+                    self.ai_selected_base_model = first.base_label.clone();
+                }
+                self.ai_models = models;
+                self.ai_model_groups = groups;
+                self.sync_selected_model_id();
+                changed = true;
+            }
+            self.ai_models_rx = None;
+        }
+
+        for task in &mut self.tasks {
+            let mut task_changed = false;
+
+            if let Some(running) = task.shell_runner.as_ref() {
+                let mut finished: Option<i32> = None;
                 while let Ok(ev) = running.rx.try_recv() {
-                    changed = true;
+                    task_changed = true;
                     match ev {
                         ShellEvent::Output(chunk) => {
-                            card.output.push_str(&chunk);
+                            task.live_status = None;
+                            task.output.push_str(&chunk);
                         }
                         ShellEvent::Done(code) => {
                             finished = Some(code);
                         }
                     }
                 }
+                if let Some(code) = finished {
+                    task.shell_runner = None;
+                    task.live_status = None;
+                    task.status = TaskStatus::Done(code);
+                    task_changed = true;
+                }
             }
-            if let Some(code) = finished {
-                card.running = None;
-                card.exit_code = Some(code);
+
+            if let Some(running) = task.ai_runner.as_ref() {
+                let mut finished: Option<i32> = None;
+                while let Ok(ev) = running.rx.try_recv() {
+                    task_changed = true;
+                    match ev {
+                        ChatEvent::ConversationId(cid) => {
+                            self.ai_conversation_id = Some(cid);
+                        }
+                        ChatEvent::Status(status) => {
+                            task.live_status = Some(status);
+                        }
+                        ChatEvent::Chunk(chunk) => {
+                            task.live_status = None;
+                            task.output.push_str(&chunk);
+                        }
+                        ChatEvent::Error(err) => {
+                            if !task.output.is_empty() && !task.output.ends_with('\n') {
+                                task.output.push('\n');
+                            }
+                            task.output.push_str(&format!("[error] {err}\n"));
+                            task.status = TaskStatus::Failed;
+                        }
+                        ChatEvent::Done(code) => {
+                            finished = Some(code);
+                        }
+                    }
+                }
+                if let Some(code) = finished {
+                    task.ai_runner = None;
+                    task.live_status = None;
+                    if task.status != TaskStatus::Failed {
+                        task.status = TaskStatus::Done(code);
+                    }
+                    status_update = Some(if code == 0 {
+                        format!("Task #{} completed", task.id)
+                    } else {
+                        format!("Task #{} exited ({code})", task.id)
+                    });
+                    task_changed = true;
+                }
+            }
+
+            if task_changed {
                 changed = true;
-            }
-            if changed
-                && let Some(tid) = card.output_tab_id
-            {
-                let full_text = format!(
-                    "$ {}\n# cwd: {}\n\n{}",
-                    card.command,
-                    short_dir_label(&card.cwd),
-                    card.output
-                );
-                sync_tab = Some((tid, full_text));
+                if let Some(tid) = task.output_tab_id {
+                    sync_tabs.push((tid, task.to_markdown_document()));
+                }
             }
         }
 
-        if let Some((tid, full_text)) = sync_tab
-            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
-        {
-            tab.editor.update(cx, |state, cx| {
-                state.set_value(full_text.clone(), window, cx);
-            });
-            tab.saved_content = full_text;
+        for (tid, full_text) in sync_tabs {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
+                tab.editor.update(cx, |state, cx| {
+                    state.set_value(full_text.clone(), window, cx);
+                });
+                tab.saved_content = full_text;
+            }
         }
 
+        // Also drain running tasks in inactive Bookmark spaces so background work keeps progressing.
+        for (sidx, space) in self.spaces.iter_mut().enumerate() {
+            if sidx == self.active_space {
+                continue;
+            }
+            for task in &mut space.tasks {
+                if let Some(running) = task.shell_runner.as_ref() {
+                    let mut finished: Option<i32> = None;
+                    while let Ok(ev) = running.rx.try_recv() {
+                        match ev {
+                            ShellEvent::Output(chunk) => {
+                                task.live_status = None;
+                                task.output.push_str(&chunk);
+                            }
+                            ShellEvent::Done(code) => finished = Some(code),
+                        }
+                    }
+                    if let Some(code) = finished {
+                        task.shell_runner = None;
+                        task.live_status = None;
+                        task.status = TaskStatus::Done(code);
+                    }
+                }
+                if let Some(running) = task.ai_runner.as_ref() {
+                    let mut finished: Option<i32> = None;
+                    while let Ok(ev) = running.rx.try_recv() {
+                        match ev {
+                            ChatEvent::ConversationId(cid) => {
+                                space.ai_conversation_id = Some(cid);
+                            }
+                            ChatEvent::Status(status) => task.live_status = Some(status),
+                            ChatEvent::Chunk(chunk) => {
+                                task.live_status = None;
+                                task.output.push_str(&chunk);
+                            }
+                            ChatEvent::Error(err) => {
+                                task.output.push_str(&format!("\n[error] {err}\n"));
+                                task.status = TaskStatus::Failed;
+                            }
+                            ChatEvent::Done(code) => finished = Some(code),
+                        }
+                    }
+                    if let Some(code) = finished {
+                        task.ai_runner = None;
+                        task.live_status = None;
+                        if task.status != TaskStatus::Failed {
+                            task.status = TaskStatus::Done(code);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = status_update {
+            self.status_message = Some(msg.into());
+        }
         if changed {
             cx.notify();
         }
@@ -1559,192 +2094,158 @@ impl Workspace {
     }
 
     fn chat_status_dto(&self) -> ChatStatusDto {
+        let running = self.has_running_task();
+        let live_status = self
+            .tasks
+            .iter()
+            .rev()
+            .find_map(|t| t.live_status.clone());
+        let mut messages = Vec::new();
+        for task in &self.tasks {
+            let prefix = match task.kind {
+                TaskKind::Ai => "",
+                TaskKind::Run => "$ ",
+            };
+            messages.push(ChatMessageDto {
+                role: "user".into(),
+                content: format!("{prefix}{}", task.title),
+            });
+            if !task.output.is_empty() {
+                messages.push(ChatMessageDto {
+                    role: "assistant".into(),
+                    content: task.output.clone(),
+                });
+            }
+        }
         ChatStatusDto {
             open: self.ai_chat_open,
-            running: self.ai_running.is_some(),
+            running,
             model: self.ai_selected_model.clone(),
             conversation_id: self.ai_conversation_id.clone(),
-            live_status: self.ai_live_status.clone(),
-            messages: self
-                .ai_messages
-                .iter()
-                .map(|m| ChatMessageDto {
-                    role: match m.role {
-                        ChatRole::User => "user".into(),
-                        ChatRole::Assistant => "assistant".into(),
-                        ChatRole::System => "system".into(),
-                    },
-                    content: m.content.clone(),
-                })
-                .collect(),
+            live_status,
+            messages,
         }
     }
 
-    fn start_ai_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        let coord = self
-            .format_active_coord(cx)
-            .unwrap_or_else(|| "buf:1".to_string());
-        let file_path = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.path.as_ref())
-            .map(|p| p.display().to_string());
-        let cwd = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.path.as_ref())
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let exe_path = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "sapium".to_string());
+    fn sync_selected_model_id(&mut self) {
+        if let Some(group) = self
+            .ai_model_groups
+            .iter()
+            .find(|g| g.base_label == self.ai_selected_base_model)
+        {
+            self.ai_selected_model = group.resolve_id(self.ai_model_effort);
+        }
+    }
 
-        let full_prompt =
-            build_agent_prompt(&prompt, &coord, file_path.as_deref(), &exe_path);
+    fn current_model_group(&self) -> Option<&ModelGroup> {
+        self.ai_model_groups
+            .iter()
+            .find(|g| g.base_label == self.ai_selected_base_model)
+            .or_else(|| self.ai_model_groups.first())
+    }
 
-        self.ai_messages.push(ChatMessage {
-            role: ChatRole::User,
-            content: prompt,
-        });
-        self.ai_messages.push(ChatMessage {
-            role: ChatRole::Assistant,
-            content: String::new(),
-        });
+    fn toggle_voice_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(running) = self.voice_running.take() {
+            running.stop();
+            if !self.voice_last_partial.is_empty() {
+                let last = std::mem::take(&mut self.voice_last_partial);
+                self.voice_base_text = append_voice_segment(&self.voice_base_text, &last);
+            }
+            self.set_status("Voice dictation stopped", cx);
+            return;
+        }
+        let existing = self.ai_input.read(cx).value().to_string();
+        self.voice_base_text = existing;
+        self.voice_last_partial.clear();
+        self.voice_running = Some(spawn_voice_dictation("zh-CN"));
+        let focus = self.ai_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.set_status("Starting voice dictation…", cx);
+    }
 
-        let running = spawn_agy_turn(
-            full_prompt,
-            Some(self.ai_selected_model.clone()),
-            self.ai_conversation_id.clone(),
-            cwd,
-        );
-        self.ai_running = Some(running);
-        self.ai_live_status = Some("Starting agy...".into());
-        self.ai_model_picker_open = false;
-        self.set_status("Antigravity (agy) is running...", cx);
+    fn poll_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut events = Vec::new();
+        if let Some(running) = self.voice_running.as_ref() {
+            while let Ok(ev) = running.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+
+        let mut finished = false;
+        for ev in events {
+            match ev {
+                VoiceEvent::Ready => {
+                    self.status_message = Some("Listening (zh-CN / EN)…".into());
+                }
+                VoiceEvent::Partial(text) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    // Guard against recognizer resetting its buffer after a pause:
+                    // commit the prior partial segment so previous speech is NEVER erased.
+                    if !self.voice_last_partial.is_empty()
+                        && is_new_utterance_reset(&self.voice_last_partial, &text)
+                    {
+                        let prev = std::mem::take(&mut self.voice_last_partial);
+                        self.voice_base_text = append_voice_segment(&self.voice_base_text, &prev);
+                    }
+                    self.voice_last_partial = text.clone();
+                    let combined = append_voice_segment(&self.voice_base_text, &text);
+                    self.ai_input.update(cx, |input, cx| {
+                        input.set_value(combined, window, cx);
+                    });
+                }
+                VoiceEvent::Final(text) => {
+                    self.voice_last_partial.clear();
+                    if !text.trim().is_empty() {
+                        self.voice_base_text = append_voice_segment(&self.voice_base_text, &text);
+                        let committed = self.voice_base_text.clone();
+                        self.ai_input.update(cx, |input, cx| {
+                            input.set_value(committed, window, cx);
+                        });
+                    }
+                }
+                VoiceEvent::Error(msg) => {
+                    self.status_message = Some(format!("Voice: {msg}").into());
+                }
+                VoiceEvent::Done => {
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            if !self.voice_last_partial.is_empty() {
+                let last = std::mem::take(&mut self.voice_last_partial);
+                self.voice_base_text = append_voice_segment(&self.voice_base_text, &last);
+            }
+            self.voice_running = None;
+        }
+        cx.notify();
     }
 
     fn submit_ai_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(running) = self.voice_running.take() {
+            running.stop();
+        }
+        self.voice_base_text.clear();
+        self.voice_last_partial.clear();
         let prompt = self.ai_input.read(cx).value().trim().to_string();
         if prompt.is_empty() {
-            return;
-        }
-
-        // `/RUN <command>` (case-insensitive) activates inline shell command mode.
-        if let Some(cmd) = strip_run_prefix(&prompt) {
-            self.ai_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-            self.start_run_command(cmd.to_string(), cx);
-            return;
-        }
-
-        if self.ai_running.is_some() {
             return;
         }
 
         self.ai_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
-        self.start_ai_prompt(prompt, cx);
-    }
 
-    fn stop_ai_chat(&mut self, cx: &mut Context<Self>) {
-        if let Some(running) = self.ai_running.take() {
-            running.cancel();
-            self.ai_live_status = None;
-            self.ai_messages.push(ChatMessage {
-                role: ChatRole::System,
-                content: "Stopped by user.".into(),
-            });
-            self.set_status("Antigravity stopped", cx);
-        }
-    }
-
-    fn clear_ai_chat(&mut self, cx: &mut Context<Self>) {
-        if let Some(running) = self.ai_running.take() {
-            running.cancel();
-        }
-        self.ai_messages.clear();
-        self.ai_conversation_id = None;
-        self.ai_live_status = None;
-        cx.notify();
-    }
-
-    fn selected_model_label(&self) -> String {
-        self.ai_models
-            .iter()
-            .find(|m| m.id == self.ai_selected_model)
-            .map(|m| m.label.clone())
-            .unwrap_or_else(|| self.ai_selected_model.clone())
-    }
-
-    fn poll_ai_chat(&mut self, cx: &mut Context<Self>) {
-        let mut finished: Option<i32> = None;
-        let mut changed = false;
-
-        if let Some(rx) = self.ai_models_rx.as_ref()
-            && let Ok(models) = rx.try_recv()
-        {
-            if !models.is_empty() {
-                if !models.iter().any(|m| m.id == self.ai_selected_model) {
-                    self.ai_selected_model = models[0].id.clone();
-                }
-                self.ai_models = models;
-                changed = true;
-            }
-            self.ai_models_rx = None;
-        }
-
-        if let Some(running) = self.ai_running.as_ref() {
-            while let Ok(ev) = running.rx.try_recv() {
-                changed = true;
-                match ev {
-                    ChatEvent::ConversationId(cid) => {
-                        self.ai_conversation_id = Some(cid);
-                    }
-                    ChatEvent::Status(status) => {
-                        self.ai_live_status = Some(status);
-                    }
-                    ChatEvent::Chunk(chunk) => {
-                        self.ai_live_status = None;
-                        if let Some(last) = self.ai_messages.last_mut()
-                            && last.role == ChatRole::Assistant
-                        {
-                            last.content.push_str(&chunk);
-                        } else {
-                            self.ai_messages.push(ChatMessage {
-                                role: ChatRole::Assistant,
-                                content: chunk,
-                            });
-                        }
-                    }
-                    ChatEvent::Error(err) => {
-                        self.ai_messages.push(ChatMessage {
-                            role: ChatRole::System,
-                            content: err,
-                        });
-                    }
-                    ChatEvent::Done(code) => {
-                        finished = Some(code);
-                    }
-                }
-            }
-        }
-
-        if let Some(code) = finished {
-            self.ai_running = None;
-            self.ai_live_status = None;
-            if code == 0 {
-                self.status_message = Some("Antigravity finished".into());
-            } else {
-                self.status_message = Some(format!("Antigravity exited ({code})").into());
-            }
-            changed = true;
-        }
-
-        if changed {
-            cx.notify();
+        // `$ <command>` launches a command task; plain text launches an AI task.
+        if let Some(cmd) = strip_run_prefix(&prompt) {
+            self.start_run_task(cmd.to_string(), cx);
+        } else {
+            self.start_ai_task(prompt, cx);
         }
     }
 
@@ -1842,94 +2343,133 @@ impl Workspace {
                 );
         }
 
-        let mut tabs_row = div()
+        let any_task_running = self.has_running_task();
+
+        // Level 1 Top Bar: Bookmark Workspaces (each owns its sidebar, buffers, and tasks) + `+`.
+        let mut bookmarks_row = div()
             .flex()
             .flex_row()
             .items_center()
+            .gap_0p5()
+            .px_1p5()
             .overflow_x_hidden();
 
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            let is_active = idx == self.active_tab;
-            let dirty = tab.is_dirty(cx);
-            let title = tab.title.clone();
-            let waiting = !tab.wait_handles.is_empty();
+        // Sidebar (Open Documents & Directory Tree) toggle icon
+        bookmarks_row = bookmarks_row.child(
+            div()
+                .id("toggle-sidebar-btn")
+                .p_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(if self.sidebar_open { fg } else { muted_fg })
+                .hover(|s| s.bg(theme.muted.opacity(0.45)).text_color(fg))
+                .tooltip(|window, cx| Tooltip::new("Toggle Sidebar (⌘\\)").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                }))
+                .child(
+                    Icon::new(if self.sidebar_open {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    })
+                    .xsmall(),
+                ),
+        );
 
-            tabs_row = tabs_row.child(
+        // Bookmark Workspaces: switching swaps the entire workspace below (sidebar, buffers, tasks).
+        for (idx, space) in self.spaces.iter().enumerate() {
+            let is_current = idx == self.active_space;
+            let dir = if is_current {
+                &self.working_dir
+            } else {
+                &space.root_dir
+            };
+            let is_pinned = self.bookmarks.is_pinned(dir);
+            let name = dir_basename(dir);
+            let full_tip = short_dir_label(dir);
+
+            bookmarks_row = bookmarks_row.child(
                 div()
-                    .id(ElementId::Name(format!("tab-{}", tab.id).into()))
+                    .id(ElementId::Name(format!("top-bm-{idx}").into()))
+                    .min_w(px(76.0))
+                    .h(px(28.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
-                    .px_3()
-                    .h(px(38.0))
-                    .border_r_1()
-                    .border_color(border)
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .rounded_sm()
                     .cursor_pointer()
-                    .bg(if is_active { active_bg } else { tab_bar_bg })
-                    .text_xs()
-                    .text_color(if is_active { fg } else { muted_fg })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_tab = idx;
-                        this.ensure_valid_layout_for_active_tab(cx);
-                        this.focus_active_editor(window, cx);
-                        cx.notify();
-                    }))
-                    .child(if dirty {
-                        div().text_color(accent).child("●").into_any_element()
+                    .bg(if is_current {
+                        active_bg
                     } else {
-                        div().into_any_element()
+                        gpui_kit::transparent_black()
                     })
+                    .text_size(px(12.5))
+                    .text_color(if is_current { fg } else { muted_fg })
+                    .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
+                    .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_to_space(idx, window, cx);
+                    }))
+                    .child(div().truncate().child(name))
                     .child(
                         div()
-                            .text_color(muted_fg.opacity(0.75))
-                            .font_family("Menlo")
-                            .child(format!("#{}", tab.id)),
-                    )
-                    .child(title)
-                    .when(waiting, |el| {
-                        el.child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(accent.opacity(0.15))
-                                .text_color(accent)
-                                .text_xs()
-                                .child("wait"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("tab-close-{}", tab.id).into()))
-                            .ml_1()
-                            .px_1()
+                            .id(ElementId::Name(format!("top-bm-pin-{idx}").into()))
+                            .p_0p5()
                             .rounded_sm()
-                            .text_color(muted_fg)
+                            .text_color(if is_current {
+                                muted_fg
+                            } else {
+                                muted_fg.opacity(0.45)
+                            })
                             .hover(|s| s.text_color(fg))
+                            .tooltip(move |window, cx| {
+                                let label = if is_pinned {
+                                    "Unpin Workspace"
+                                } else {
+                                    "Pin Workspace"
+                                };
+                                Tooltip::new(label).build(window, cx)
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab_at(idx, window, cx);
+                                if is_pinned {
+                                    this.unpin_space_at(idx, cx);
+                                } else if is_current {
+                                    this.on_pin_current_folder(&PinCurrentFolder, window, cx);
+                                }
                             }))
-                            .child("×"),
+                            .child(
+                                Icon::new(if is_pinned {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                })
+                                .size(px(11.0)),
+                            ),
                     ),
             );
         }
 
-        tabs_row = tabs_row.child(
+        // `+` button: add a new Bookmark Workspace by choosing its base folder
+        bookmarks_row = bookmarks_row.child(
             div()
-                .id("new-tab-btn")
-                .px_2p5()
-                .h(px(38.0))
-                .flex()
-                .items_center()
+                .id("top-add-bm-btn")
+                .p_1p5()
+                .rounded_sm()
                 .cursor_pointer()
-                .text_sm()
-                .text_color(muted_fg)
-                .hover(|s| s.text_color(fg))
+                .text_color(muted_fg.opacity(0.75))
+                .hover(|s| s.bg(theme.muted.opacity(0.45)).text_color(fg))
+                .tooltip(|window, cx| {
+                    Tooltip::new("New Workspace…").build(window, cx)
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.on_new_file(&NewFile, window, cx);
+                    this.add_new_bookmark_space(window, cx);
                 }))
-                .child("+"),
+                .child(Icon::new(IconName::Plus).size(px(12.0))),
         );
 
         let drag_spacer = div()
@@ -1938,130 +2478,53 @@ impl Workspace {
             .min_w(px(24.0))
             .window_control_area(WindowControlArea::Drag);
 
-        let layout_switcher = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .rounded_sm()
-            .border_1()
-            .border_color(border)
-            .overflow_hidden()
-            .children([LayoutMode::Buffer, LayoutMode::Preview].map(|mode| {
-                let selected = self.layout == mode;
-                div()
-                    .id(ElementId::Name(format!("layout-{}", mode.label()).into()))
-                    .px_2()
-                    .py_0p5()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if selected {
-                        accent.opacity(0.18)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .text_color(if selected { accent } else { muted_fg })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.layout = mode;
-                        this.focus_active_editor(window, cx);
-                        cx.notify();
-                    }))
-                    .child(mode.label())
-            }));
-
-        let active_preview = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.resolved_preview(self.preview_mode, cx));
-        let supports_preview = active_preview.is_some();
-        let is_markdown = active_preview == Some(ResolvedPreview::Markdown);
-
         let right_controls = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1p5()
+            .gap_1()
             .px_2()
             .child(
                 div()
-                    .id("toggle-sidebar-btn")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if self.sidebar_open {
-                        accent.opacity(0.18)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .text_color(if self.sidebar_open { accent } else { muted_fg })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_toggle_sidebar(&ToggleSidebar, window, cx);
-                    }))
-                    .child("★"),
-            )
-            .when(supports_preview, |el| el.child(layout_switcher))
-            .when(is_markdown, |el| {
-                el.child(
-                    div()
-                        .id("toggle-outline-btn")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if self.show_outline {
-                            accent.opacity(0.15)
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_color(if self.show_outline { accent } else { muted_fg })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.on_toggle_outline(&ToggleOutline, window, cx);
-                        }))
-                        .child("TOC"),
-                )
-            })
-            .child(
-                div()
                     .id("toggle-ai-btn")
-                    .px_2()
-                    .py_1()
+                    .p_1p5()
                     .rounded_sm()
                     .cursor_pointer()
-                    .text_xs()
                     .bg(if self.ai_chat_open {
-                        accent.opacity(0.18)
+                        accent.opacity(0.16)
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .text_color(if self.ai_chat_open { accent } else { muted_fg })
+                    .text_color(if self.ai_chat_open || any_task_running {
+                        accent
+                    } else {
+                        muted_fg
+                    })
+                    .hover(|s| s.bg(theme.muted.opacity(0.45)).text_color(fg))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Interaction & Tasks (⌘L)").build(window, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_ai_chat(&ToggleAiChat, window, cx);
                     }))
-                    .child(if self.ai_running.is_some() {
-                        "AI…"
-                    } else {
-                        "AI ⌘L"
-                    }),
+                    .child(Icon::new(IconName::SquareTerminal).xsmall()),
             )
             .child(
                 div()
                     .id("open-palette-btn")
-                    .px_2()
-                    .py_1()
+                    .p_1p5()
                     .rounded_sm()
                     .cursor_pointer()
-                    .text_xs()
                     .text_color(muted_fg)
-                    .hover(|s| s.text_color(fg))
+                    .hover(|s| s.bg(theme.muted.opacity(0.45)).text_color(fg))
+                    .tooltip(|window, cx| Tooltip::new("Command Palette (⌘⇧P)").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_palette(&ToggleCommandPalette, window, cx);
                     }))
-                    .child("⌘⇧P"),
+                    .child(Icon::new(IconName::Search).xsmall()),
             );
 
-        // Unified custom titlebar + tab bar (clears macOS traffic lights on the left).
+        // Unified custom titlebar (Level 1: Directory Bookmarks + minimal icon controls).
         div()
             .flex()
             .flex_row()
@@ -2075,59 +2538,41 @@ impl Workspace {
                 div()
                     .w(px(78.0))
                     .h_full()
-                    .border_r_1()
-                    .border_color(border)
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(tabs_row)
+            .child(bookmarks_row)
             .child(drag_spacer)
             .child(right_controls)
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let accent = theme.primary;
         let muted_fg = theme.muted_foreground;
-        let fg = theme.foreground;
+        let quiet = muted_fg.opacity(0.42);
 
-        let (path_text, coord_badge, stats_text, preview_kind) =
+        let (left_label, compact_coord, stats_short) =
             if let Some(tab) = self.tabs.get(self.active_tab) {
                 let ed = tab.editor.read(cx);
+                let pos = ed.cursor_position();
                 let stats = compute_stats(ed.value().as_ref());
-                let path = tab
-                    .path
+                let name = self
+                    .status_message
                     .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| tab.title.to_string());
-                let resolved = match tab.resolved_preview(self.preview_mode, cx) {
-                    Some(ResolvedPreview::Cirru) => {
-                        if tab.calcit_viewer.read(cx).is_snapshot() {
-                            "Calcit Snapshot"
-                        } else {
-                            "Cirru"
-                        }
-                    }
-                    Some(ResolvedPreview::Markdown) => "Markdown",
-                    None => "Plain Text",
-                };
-                let coord = self
-                    .format_active_coord(cx)
-                    .unwrap_or_else(|| format!("buf:{}", tab.id));
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        tab.path
+                            .as_ref()
+                            .map(|p| short_dir_label(p))
+                            .unwrap_or_else(|| tab.title.to_string())
+                    });
                 (
-                    path,
-                    coord,
-                    format!("{} words · {} chars", stats.words, stats.chars),
-                    resolved,
+                    name,
+                    format!("#{} · {}:{}", tab.id, pos.line + 1, pos.character + 1),
+                    format!("{}w", stats.words),
                 )
             } else {
-                (String::new(), String::new(), String::new(), "")
+                (String::new(), String::new(), String::new())
             };
-
-        let left_text = self
-            .status_message
-            .as_ref()
-            .map(|s| s.to_string())
-            .unwrap_or(path_text);
 
         div()
             .flex()
@@ -2135,14 +2580,15 @@ impl Workspace {
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(24.0))
+            .h(px(22.0))
             .px_3()
-            .bg(theme.tab_bar)
+            .bg(theme.background)
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(theme.border.opacity(0.45))
             .text_xs()
-            .text_color(muted_fg)
-            .child(div().truncate().child(left_text))
+            .text_color(quiet)
+            .hover(|s| s.text_color(muted_fg))
+            .child(div().truncate().child(left_label))
             .child(
                 div()
                     .flex()
@@ -2152,21 +2598,18 @@ impl Workspace {
                     .child(
                         div()
                             .id("copy-coord-badge")
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(accent.opacity(0.14))
-                            .text_color(accent)
                             .font_family("Menlo")
                             .cursor_pointer()
-                            .hover(|s| s.text_color(fg))
+                            .hover(|s| s.text_color(theme.foreground))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Copy Buffer Coordinates (⌘⇧C)").build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_copy_buffer_coord(&CopyBufferCoord, window, cx);
                             }))
-                            .child(coord_badge),
+                            .child(compact_coord),
                     )
-                    .child(stats_text)
-                    .child(preview_kind)
-                    .child(if self.soft_wrap { "Wrap" } else { "No Wrap" }),
+                    .child(stats_short),
             )
     }
 
@@ -2192,10 +2635,7 @@ impl Workspace {
         }
 
         let theme = cx.theme();
-        let border = theme.border;
         let bg = theme.background;
-        let fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
         let source = tab.editor.read(cx).value();
         let body = render_markdown_preview(
             ElementId::Name(format!("md-preview-{}", tab.id).into()),
@@ -2207,64 +2647,127 @@ impl Workspace {
         );
 
         div()
+            .id("preview-scroll")
             .size_full()
-            .flex()
-            .flex_col()
             .bg(bg)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted_fg)
-                            .child("Markdown Preview"),
-                    )
-                    .child(
-                        div()
-                            .id("preview-close-btn")
-                            .px_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .hover(|s| s.text_color(fg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_layout_buffer(&LayoutBuffer, window, cx);
-                            }))
-                            .child("×"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("preview-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .overflow_y_scroll()
+            .child(body)
             .into_any_element()
     }
 
-    fn render_ai_chat_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_center_floating_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.wait_mode {
+            return None;
+        }
+        let active_preview = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.resolved_preview(self.preview_mode, cx))?;
+
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let accent = theme.primary;
+        let is_preview = self.layout == LayoutMode::Preview;
+        let is_markdown_preview = is_preview && active_preview == ResolvedPreview::Markdown;
+
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .right_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .p_0p5()
+                .rounded_md()
+                .bg(theme.tab_bar.opacity(0.92))
+                .border_1()
+                .border_color(border.opacity(0.85))
+                .shadow_sm()
+                .when(is_markdown_preview, |el| {
+                    let outline_on = self.show_outline;
+                    el.child(
+                        div()
+                            .id("center-outline-btn")
+                            .p_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if outline_on {
+                                accent.opacity(0.16)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .text_color(if outline_on { accent } else { muted_fg })
+                            .hover(|s| s.bg(theme.muted.opacity(0.5)).text_color(fg))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Toggle Outline (⌘⇧O)").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_toggle_outline(&ToggleOutline, window, cx);
+                            }))
+                            .child(Icon::new(IconName::BookOpen).size(px(13.0))),
+                    )
+                })
+                .child(
+                    div()
+                        .id("center-preview-toggle-btn")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_preview {
+                            accent.opacity(0.14)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_xs()
+                        .text_color(if is_preview { accent } else { muted_fg })
+                        .hover(|s| s.bg(theme.muted.opacity(0.5)).text_color(fg))
+                        .tooltip(move |window, cx| {
+                            let label = if is_preview {
+                                "Switch to Buffer (⌘⇧V)"
+                            } else {
+                                "Preview (⌘⇧V)"
+                            };
+                            Tooltip::new(label).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_toggle_preview(&TogglePreview, window, cx);
+                        }))
+                        .child(
+                            Icon::new(if is_preview {
+                                IconName::FileText
+                            } else {
+                                IconName::Eye
+                            })
+                            .size(px(13.0)),
+                        )
+                        .child(if is_preview { "Buffer" } else { "Preview" }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_interaction_rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let bg = theme.background;
         let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
-        let is_running = self.ai_running.is_some();
-
-        let coord_hint = self
-            .format_active_coord(cx)
-            .unwrap_or_else(|| "buf:1".to_string());
+        let secondary = theme.secondary;
+        let muted = theme.muted;
+        let popover = theme.popover;
+        let tab_bar = theme.tab_bar;
+        let danger = theme.danger;
+        let running_count = self.tasks.iter().filter(|t| t.is_running()).count();
 
         let header = div()
             .flex()
@@ -2284,9 +2787,14 @@ impl Workspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
-                    .child("Antigravity (agy)")
-                    .when(is_running, |el| {
-                        el.child(div().text_color(accent).child("running..."))
+                    .child("Tasks")
+                    .when(running_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(accent)
+                                .child(format!("{running_count} running")),
+                        )
                     }),
             )
             .child(
@@ -2294,253 +2802,341 @@ impl Workspace {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
+                    .when(!self.tasks.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("tasks-clear-btn")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .hover(|s| s.text_color(fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_tasks(cx);
+                                }))
+                                .child("Clear"),
+                        )
+                    })
                     .child(
                         div()
-                            .id("ai-clear-btn")
+                            .id("rail-close-btn")
+                            .p_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(muted_fg)
+                            .hover(|s| s.text_color(fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_toggle_ai_chat(&ToggleAiChat, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(12.0))),
+                    ),
+            );
+
+        let mut cards_col = div().flex().flex_col().gap_2().p_2p5();
+        if self.tasks.is_empty() {
+            cards_col = cards_col.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border.opacity(0.6))
+                    .bg(tab_bar.opacity(0.5))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Dispatch an AI prompt or `$ <cmd>` below.")
+                    .child("Each run creates a task card here — click any card to open it as a Buffer (with Preview)."),
+            );
+        } else {
+            // Newest task cards at top for immediate visibility.
+            for task in self.tasks.iter().rev() {
+                cards_col = cards_col.child(self.render_task_card(task, cx));
+            }
+        }
+
+        let current_input = self.ai_input.read(cx).value();
+        let is_run_mode = strip_run_prefix(current_input.as_ref()).is_some();
+        let base_model_label = self.ai_selected_base_model.clone();
+        let available_efforts = self
+            .current_model_group()
+            .map(|g| g.available_efforts())
+            .unwrap_or_default();
+        let has_efforts = available_efforts.len() > 1;
+        let effort_label = self.ai_model_effort.short_label();
+
+        let is_listening = self.voice_running.is_some();
+        let bottom_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .child(if is_run_mode {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(secondary)
+                            .text_color(fg)
+                            .font_family("Menlo")
+                            .child("RUN"),
+                    )
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_color(muted_fg)
+                            .truncate()
+                            .child(short_dir_label(&self.working_dir)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("composer-model-btn")
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
                             .text_color(muted_fg)
-                            .hover(|s| s.text_color(fg))
+                            .hover(|s| s.bg(muted.opacity(0.45)).text_color(fg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_ai_chat(cx);
+                                this.ai_model_picker_open = !this.ai_model_picker_open;
+                                this.ai_effort_picker_open = false;
+                                cx.notify();
                             }))
-                            .child("Clear"),
+                            .child(div().truncate().child(base_model_label))
+                            .child(if self.ai_model_picker_open { "▲" } else { "▼" }),
                     )
-                    .child(
-                        div()
-                            .id("ai-close-btn")
-                            .px_1()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .hover(|s| s.text_color(fg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_toggle_ai_chat(&ToggleAiChat, window, cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
-
-        let model_label = self.selected_model_label();
-        let model_bar = div()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(border)
-            .bg(theme.tab_bar)
+                    .when(has_efforts, |el| {
+                        el.child(
+                            div()
+                                .id("composer-effort-btn")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(border.opacity(0.75))
+                                .bg(secondary)
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .hover(|s| s.bg(muted).text_color(fg))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Reasoning Effort (Low / Med / High)")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ai_effort_picker_open = !this.ai_effort_picker_open;
+                                    this.ai_model_picker_open = false;
+                                    cx.notify();
+                                }))
+                                .child(effort_label),
+                        )
+                    })
+                    .into_any_element()
+            })
             .child(
                 div()
-                    .id("ai-model-selector-btn")
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .hover(|s| s.text_color(fg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_model_picker_open = !this.ai_model_picker_open;
-                        cx.notify();
-                    }))
-                    .child(format!("Model: {model_label}"))
-                    .child(if self.ai_model_picker_open { "▲" } else { "▼" }),
-            )
-            .when(self.ai_model_picker_open, |el| {
-                let mut list = div()
-                    .id("ai-model-list")
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(border)
-                    .bg(theme.popover)
-                    .flex()
-                    .flex_col();
-                for (i, m) in self.ai_models.iter().enumerate() {
-                    let selected = m.id == self.ai_selected_model;
-                    let mid = m.id.clone();
-                    list = list.child(
-                        div()
-                            .id(ElementId::Name(format!("ai-model-opt-{i}").into()))
-                            .px_3()
-                            .py_1p5()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if selected {
-                                accent.opacity(0.16)
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .text_color(if selected { accent } else { fg })
-                            .hover(|s| s.bg(theme.muted.opacity(0.5)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ai_selected_model = mid.clone();
-                                this.ai_model_picker_open = false;
-                                cx.notify();
-                            }))
-                            .child(m.label.clone()),
-                    );
-                }
-                el.child(list)
-            });
-
-        let mut messages_col = div().flex().flex_col().gap_3().p_3();
-
-        if self.ai_messages.is_empty() {
-            messages_col = messages_col.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(theme.muted.opacity(0.25))
-                    .flex()
-                    .flex_col()
                     .gap_1p5()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child("Prompt Antigravity (`agy`) directly from here.")
-                    .child("It automatically receives your current buffer coordinate & CLI path so it can read and edit your live buffer (with ⌘Z undo)."),
-            );
-        } else {
-            for (idx, msg) in self.ai_messages.iter().enumerate() {
-                let (role_label, bubble_bg, text_col) = match msg.role {
-                    ChatRole::User => ("You", accent.opacity(0.12), fg),
-                    ChatRole::Assistant => ("Antigravity", theme.muted.opacity(0.35), fg),
-                    ChatRole::System => ("System", theme.danger.opacity(0.10), theme.danger),
-                };
-
-                let content_el: AnyElement = if msg.role == ChatRole::Assistant {
-                    if msg.content.is_empty() {
-                        let status_text = self
-                            .ai_live_status
-                            .clone()
-                            .unwrap_or_else(|| "Thinking...".into());
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(status_text)
-                            .into_any_element()
-                    } else {
-                        TextView::markdown(
-                            ElementId::Name(format!("ai-msg-{idx}").into()),
-                            msg.content.clone(),
-                        )
-                        .selectable(true)
-                        .into_any_element()
-                    }
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(text_col)
-                        .child(msg.content.clone())
-                        .into_any_element()
-                };
-
-                messages_col = messages_col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(bubble_bg)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if msg.role == ChatRole::User {
-                                    accent
+                            .id("ai-voice-btn")
+                            .p_1p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if is_listening {
+                                danger.opacity(0.6)
+                            } else {
+                                border
+                            })
+                            .cursor_pointer()
+                            .bg(if is_listening {
+                                danger.opacity(0.18)
+                            } else {
+                                secondary
+                            })
+                            .text_color(if is_listening { danger } else { muted_fg })
+                            .hover(|s| {
+                                s.bg(if is_listening {
+                                    danger.opacity(0.28)
                                 } else {
-                                    muted_fg
+                                    muted
                                 })
-                                .child(role_label),
-                        )
-                        .child(content_el),
+                                .text_color(if is_listening { danger } else { fg })
+                            })
+                            .tooltip(move |window, cx| {
+                                let tip = if is_listening {
+                                    "Stop Voice Dictation"
+                                } else {
+                                    "Voice Input (macOS Speech · zh-CN / EN)"
+                                };
+                                Tooltip::new(tip).build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_voice_dictation(window, cx);
+                            }))
+                            .child(
+                                Icon::new(if is_listening {
+                                    IconName::Square
+                                } else {
+                                    IconName::Mic
+                                })
+                                .size(px(12.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ai-send-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .bg(secondary)
+                            .text_xs()
+                            .text_color(fg)
+                            .hover(|s| s.bg(muted).border_color(muted_fg.opacity(0.6)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_ai_prompt(window, cx);
+                            }))
+                            .child(if is_run_mode { "Run" } else { "Send" }),
+                    ),
+            );
+
+        let model_picker = if self.ai_model_picker_open && !is_run_mode {
+            let mut list = div()
+                .id("ai-model-list")
+                .max_h(px(200.0))
+                .overflow_y_scroll()
+                .rounded_sm()
+                .border_1()
+                .border_color(border)
+                .bg(popover)
+                .flex()
+                .flex_col();
+            for (i, g) in self.ai_model_groups.iter().enumerate() {
+                let selected = g.base_label == self.ai_selected_base_model;
+                let base_name = g.base_label.clone();
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(format!("ai-model-opt-{i}").into()))
+                        .px_2p5()
+                        .py_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if selected {
+                            accent.opacity(0.16)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_color(if selected { accent } else { fg })
+                        .hover(|s| s.bg(muted.opacity(0.5)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ai_selected_base_model = base_name.clone();
+                            this.sync_selected_model_id();
+                            this.ai_model_picker_open = false;
+                            cx.notify();
+                        }))
+                        .child(g.base_label.clone()),
                 );
             }
-        }
-
-        let current_input = self.ai_input.read(cx).value();
-        let is_run_mode = strip_run_prefix(current_input.as_ref()).is_some();
-        let context_label = if is_run_mode {
-            format!("/RUN · {}", short_dir_label(&self.working_dir))
+            Some(list.into_any_element())
+        } else if self.ai_effort_picker_open && !is_run_mode && has_efforts {
+            let mut row = div()
+                .id("ai-effort-list")
+                .p_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(border)
+                .bg(popover)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1();
+            for (i, eff) in available_efforts.iter().copied().enumerate() {
+                let selected = eff == self.ai_model_effort;
+                row = row.child(
+                    div()
+                        .id(ElementId::Name(format!("ai-effort-opt-{i}").into()))
+                        .flex_1()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .bg(if selected {
+                            accent.opacity(0.18)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_color(if selected { accent } else { fg })
+                        .hover(|s| s.bg(muted.opacity(0.5)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ai_model_effort = eff;
+                            this.sync_selected_model_id();
+                            this.ai_effort_picker_open = false;
+                            cx.notify();
+                        }))
+                        .child(eff.short_label()),
+                );
+            }
+            Some(row.into_any_element())
         } else {
-            format!("Context: {coord_hint}")
+            None
         };
 
-        let input_area = div()
+        let composer = div()
             .flex()
             .flex_col()
             .gap_1p5()
             .p_2p5()
             .border_t_1()
             .border_color(border)
-            .bg(theme.tab_bar)
+            .bg(tab_bar)
+            .when_some(model_picker, |el, picker| el.child(picker))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(if is_run_mode { accent } else { muted_fg })
-                    .child(div().font_family("Menlo").truncate().child(context_label))
-                    .when(!is_run_mode && self.ai_conversation_id.is_some(), |el| {
-                        el.child(div().text_color(accent).child("session active"))
-                    }),
+                    .w_full()
+                    .font_family("Menlo")
+                    .child(Textarea::new(&self.ai_input)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.ai_input)))
-                    .child(if is_running {
-                        div()
-                            .id("ai-stop-btn")
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(theme.danger)
-                            .text_xs()
-                            .text_color(rgb(0xffffff))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_ai_chat(cx);
-                            }))
-                            .child("Stop")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("ai-send-btn")
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(accent)
-                            .text_xs()
-                            .text_color(theme.primary_foreground)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_ai_prompt(window, cx);
-                            }))
-                            .child("Send")
-                            .into_any_element()
-                    }),
-            );
-
-        let run_card = self.render_run_card(cx);
+            .child(bottom_controls);
 
         div()
-            .w(px(360.0))
-            .min_w(px(300.0))
+            .w(px(340.0))
+            .min_w(px(280.0))
             .h_full()
             .border_l_1()
             .border_color(border)
@@ -2548,183 +3144,194 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(header)
-            .child(model_bar)
-            .when_some(run_card, |el, card| el.child(card))
             .child(
                 div()
-                    .id("ai-chat-scroll")
+                    .id("tasks-rail-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(messages_col),
+                    .child(cards_col),
             )
-            .child(input_area)
+            .child(composer)
             .into_any_element()
     }
 
-    fn render_run_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let card = self.run_card.as_ref()?;
+    fn render_task_card(&self, task: &InteractionTask, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
-        let is_running = card.running.is_some();
-        let has_output = !card.output.is_empty();
 
-        let (status_label, status_color) = if is_running {
-            ("Running…".to_string(), accent)
-        } else if card.exit_code == Some(0) {
-            ("✓ 0".to_string(), rgb(0x22c55e).into())
-        } else {
-            (
-                format!("✗ {}", card.exit_code.unwrap_or(1)),
-                theme.danger,
-            )
+        let task_id = task.id;
+        let is_running = task.is_running();
+        let has_output = !task.output.is_empty();
+        let kind_badge = match task.kind {
+            TaskKind::Ai => "AI",
+            TaskKind::Run => "RUN",
         };
+        let (status_label, status_color) = match task.status {
+            TaskStatus::Running => ("Running…".to_string(), accent),
+            TaskStatus::Done(0) => ("✓".to_string(), rgb(0x22c55e).into()),
+            TaskStatus::Done(code) => (format!("✗ {code}"), theme.danger),
+            TaskStatus::Failed => ("✗".to_string(), theme.danger),
+        };
+        let title_text = match task.kind {
+            TaskKind::Ai => task.title.clone(),
+            TaskKind::Run => format!("$ {}", task.title),
+        };
+        let tail = task.tail_preview(3);
 
-        let tail = card.tail_preview(3);
-        let cmd_title = format!("$ {}", card.command);
-
-        Some(
-            div()
-                .mx_2p5()
-                .mt_2()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .bg(theme.tab_bar)
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_running {
+                accent.opacity(0.45)
+            } else {
+                border.opacity(0.85)
+            })
+            .bg(theme.tab_bar)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(border.opacity(0.65))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_size(px(10.0))
+                                    .font_family("Menlo")
+                                    .text_color(muted_fg)
+                                    .child(kind_badge),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(status_color)
+                                    .child(status_label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .when(is_running, |el| {
+                                el.child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(status_color)
-                                        .child(status_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family("Menlo")
-                                        .text_color(fg)
-                                        .truncate()
-                                        .child(cmd_title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .when(is_running, |el| {
-                                    el.child(
-                                        div()
-                                            .id("run-card-stop")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(theme.danger.opacity(0.18))
-                                            .text_xs()
-                                            .text_color(theme.danger)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_run_card(cx);
-                                            }))
-                                            .child("Stop"),
-                                    )
-                                })
-                                .when(has_output, |el| {
-                                    el.child(
-                                        div()
-                                            .id("run-card-insert")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .hover(|s| s.text_color(fg))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.insert_run_output_to_buffer(window, cx);
-                                            }))
-                                            .child("Insert"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("run-card-open-buf")
+                                        .id(ElementId::Name(format!("task-stop-{task_id}").into()))
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
                                         .cursor_pointer()
-                                        .bg(accent.opacity(0.16))
+                                        .bg(theme.danger.opacity(0.16))
                                         .text_xs()
-                                        .text_color(accent)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_run_card_as_buffer(window, cx);
+                                        .text_color(theme.danger)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.stop_task(task_id, cx);
                                         }))
-                                        .child("Buffer"),
+                                        .child("Stop"),
                                 )
-                                .child(
+                            })
+                            .when(has_output, |el| {
+                                el.child(
                                     div()
-                                        .id("run-card-dismiss")
+                                        .id(ElementId::Name(format!("task-insert-{task_id}").into()))
                                         .px_1()
+                                        .py_0p5()
+                                        .rounded_sm()
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(muted_fg)
                                         .hover(|s| s.text_color(fg))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(c) = this.run_card.take()
-                                                && let Some(r) = c.running
-                                            {
-                                                r.cancel();
-                                            }
-                                            cx.notify();
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Insert output into active buffer")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.insert_task_output_to_buffer(task_id, window, cx);
                                         }))
-                                        .child("×"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("run-card-tail")
-                        .px_2p5()
-                        .py_1p5()
-                        .cursor_pointer()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .hover(|s| s.text_color(fg))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_run_card_as_buffer(window, cx);
-                        }))
-                        .child(tail),
-                )
-                .into_any_element(),
-        )
+                                        .child("Insert"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("task-open-{task_id}").into()))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(muted_fg)
+                                    .hover(|s| s.text_color(fg))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Open as Buffer (supports Preview)")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_task_as_buffer(task_id, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::FileText).size(px(12.0))),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("task-dismiss-{task_id}").into()))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(muted_fg.opacity(0.65))
+                                    .hover(|s| s.text_color(fg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_task(task_id, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.0))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("task-tail-{task_id}").into()))
+                    .px_2p5()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .hover(|s| s.text_color(fg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_task_as_buffer(task_id, window, cx);
+                    }))
+                    .child(tail),
+            )
+            .into_any_element()
     }
 
+    /// Level 2 Left Sidebar: Open Documents / Buffers (clean, quiet vertical list).
     fn render_pinned_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -2732,67 +3339,6 @@ impl Workspace {
         let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
-        let current_is_pinned = self.bookmarks.is_pinned(&self.working_dir);
-
-        let current_dir_bar = div()
-            .px_2()
-            .py_1p5()
-            .border_b_1()
-            .border_color(border)
-            .bg(theme.background.opacity(0.45))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .font_family("Menlo")
-                    .text_color(fg)
-                    .truncate()
-                    .child(short_dir_label(&self.working_dir)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("sidebar-up-dir-btn")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(theme.muted.opacity(0.45))
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .hover(|s| s.text_color(fg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(parent) = this.working_dir.parent().map(Path::to_path_buf)
-                                {
-                                    this.switch_working_dir(parent, cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .child("↑ Up"),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-browse-dir-btn")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(accent.opacity(0.14))
-                            .text_xs()
-                            .text_color(accent)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_folder(&OpenFolder, window, cx);
-                            }))
-                            .child("Browse…"),
-                    ),
-            );
 
         let header = div()
             .flex()
@@ -2801,163 +3347,365 @@ impl Workspace {
             .justify_between()
             .px_2p5()
             .py_1p5()
-            .border_b_1()
-            .border_color(border)
             .child(
                 div()
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted_fg)
-                    .child("PINNED DIRS"),
+                    .text_color(muted_fg.opacity(0.55))
+                    .child("OPEN"),
             )
             .child(
                 div()
-                    .id("sidebar-add-folder-btn")
-                    .px_1()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .hover(|s| s.text_color(fg))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_open_folder(&OpenFolder, window, cx);
-                    }))
-                    .child("+"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .id("sidebar-quick-open-btn")
+                            .p_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(muted_fg.opacity(0.7))
+                            .hover(|s| s.text_color(fg))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Quick Open File (⌘P)").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_toggle_quick_open(&ToggleQuickOpen, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Search).size(px(12.0))),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-new-doc-btn")
+                            .p_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(muted_fg.opacity(0.7))
+                            .hover(|s| s.text_color(fg))
+                            .tooltip(|window, cx| Tooltip::new("New File (⌘N)").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_new_file(&NewFile, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Plus).size(px(12.0))),
+                    ),
             );
 
         let mut list = div()
-            .id("pinned-dirs-scroll")
+            .id("open-docs-scroll")
+            .max_h(px(200.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_1p5()
+            .pb_1p5();
+
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let is_active = idx == self.active_tab;
+            let dirty = tab.is_dirty(cx);
+            let title = tab.title.clone();
+            let full_tip = tab
+                .path
+                .as_ref()
+                .map(|p| short_dir_label(p))
+                .unwrap_or_else(|| title.to_string());
+
+            list = list.child(
+                div()
+                    .id(ElementId::Name(format!("doc-item-{}", tab.id).into()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        theme.background
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme.muted.opacity(0.4)))
+                    .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_tab_index(idx, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when(dirty, |el| {
+                                el.child(div().text_xs().text_color(accent).child("●"))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_active { fg } else { muted_fg })
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("doc-close-{}", tab.id).into()))
+                            .p_0p5()
+                            .rounded_sm()
+                            .text_color(muted_fg.opacity(0.5))
+                            .hover(|s| s.text_color(fg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_at(idx, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(12.0))),
+                    ),
+            );
+        }
+
+        let dir_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_2p5()
+            .py_1p5()
+            .border_t_1()
+            .border_color(border.opacity(0.65))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg.opacity(0.65))
+                    .truncate()
+                    .child(dir_basename(&self.working_dir)),
+            )
+            .child(
+                div()
+                    .id("sidebar-change-root-btn")
+                    .p_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(muted_fg.opacity(0.5))
+                    .hover(|s| s.text_color(fg))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Change Workspace Root Folder…").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_open_folder(&OpenFolder, window, cx);
+                    }))
+                    .child(Icon::new(IconName::FolderOpen).size(px(11.0))),
+            );
+
+        let active_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
+        let mut tree_list = div()
+            .id("dir-tree-scroll")
             .flex_1()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_0p5()
-            .p_1p5();
+            .px_1p5()
+            .pb_2();
 
-        if self.bookmarks.pinned.is_empty() {
-            list = list.child(
-                div()
-                    .p_2()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child("Pin frequent folders below for one-click jump."),
-            );
-        } else {
-            for (idx, dir) in self.bookmarks.pinned.iter().enumerate() {
-                let is_current = *dir == self.working_dir;
-                let dir_click = dir.clone();
-                let dir_unpin = dir.clone();
-                let name = dir_basename(dir);
-                let short = short_dir_label(dir);
+        // Collect all level-1 folder paths so expanding one can cleanly fold its siblings.
+        let sibling_dirs: Vec<PathBuf> = self
+            .dir_tree
+            .nodes
+            .iter()
+            .filter(|n| n.is_dir)
+            .map(|n| n.path.clone())
+            .collect();
 
-                list = list.child(
+        for (i, node) in self.dir_tree.nodes.iter().enumerate() {
+            if node.is_dir {
+                let collapsed = self.collapsed_dirs.contains(&node.path);
+                let toggle_path = node.path.clone();
+                let siblings_for_click = sibling_dirs.clone();
+
+                tree_list = tree_list.child(
                     div()
-                        .id(ElementId::Name(format!("pinned-dir-{idx}").into()))
+                        .id(ElementId::Name(format!("tree-dir-{i}").into()))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
                         .gap_1()
-                        .px_2()
-                        .py_1p5()
+                        .px_1p5()
+                        .py_1()
                         .rounded_sm()
                         .cursor_pointer()
-                        .bg(if is_current {
-                            accent.opacity(0.16)
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| s.bg(theme.muted.opacity(0.45)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_working_dir(dir_click.clone(), cx);
-                            this.quick_open_open = true;
-                            this.quick_open_state.update(cx, |state, cx| {
-                                state.set_query("", window, cx);
-                                state.focus(window, cx);
-                            });
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.collapsed_dirs.contains(&toggle_path) {
+                                // Expanding this folder: collapse its siblings to keep the tree focused,
+                                // while keeping the bookmark root strictly anchored.
+                                for sib in &siblings_for_click {
+                                    if sib != &toggle_path {
+                                        this.collapsed_dirs.insert(sib.clone());
+                                    }
+                                }
+                                this.collapsed_dirs.remove(&toggle_path);
+                            } else {
+                                this.collapsed_dirs.insert(toggle_path.clone());
+                            }
                             cx.notify();
                         }))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(if is_current {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_current { accent } else { fg })
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_fg.opacity(0.75))
-                                        .truncate()
-                                        .child(short),
-                                ),
+                                .w(px(10.0))
+                                .text_size(px(10.0))
+                                .text_color(muted_fg.opacity(0.65))
+                                .child(if collapsed { "▸" } else { "▾" }),
                         )
-                        .child(
+                        .child(div().truncate().child(node.name.clone())),
+                );
+
+                if !collapsed {
+                    for (j, child) in node.children.iter().enumerate() {
+                        let cpath = child.path.clone();
+                        let is_open_active = active_path.as_ref() == Some(&child.path);
+                        let is_dir = child.is_dir;
+
+                        tree_list = tree_list.child(
                             div()
-                                .id(ElementId::Name(format!("unpin-dir-{idx}").into()))
-                                .px_1()
+                                .id(ElementId::Name(format!("tree-child-{i}-{j}").into()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .pl_5()
+                                .pr_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if is_open_active {
+                                    theme.background
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
                                 .text_xs()
-                                .text_color(muted_fg)
-                                .hover(|s| s.text_color(fg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.bookmarks.remove_pin(&dir_unpin);
-                                    cx.notify();
+                                .text_color(if is_open_active {
+                                    fg
+                                } else if is_dir {
+                                    muted_fg.opacity(0.65)
+                                } else {
+                                    muted_fg.opacity(0.78)
+                                })
+                                .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
+                                .when(is_dir, |el| {
+                                    el.tooltip(|window, cx| {
+                                        Tooltip::new("Subfolder (use ⌘P to open deeper files)")
+                                            .build(window, cx)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !is_dir {
+                                        this.open_path(cpath.clone(), None, window, cx);
+                                    }
                                 }))
-                                .child("×"),
-                        ),
+                                .when(is_dir, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(muted_fg.opacity(0.5))
+                                            .child("▸"),
+                                    )
+                                })
+                                .child(div().truncate().child(child.name.clone())),
+                        );
+                    }
+
+                    if node.truncated_children > 0 {
+                        let count = node.truncated_children;
+                        tree_list = tree_list.child(
+                            div()
+                                .id(ElementId::Name(format!("tree-more-{i}").into()))
+                                .pl_5()
+                                .pr_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(muted_fg.opacity(0.55))
+                                .hover(|s| s.text_color(fg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_toggle_quick_open(&ToggleQuickOpen, window, cx);
+                                }))
+                                .child(format!("… +{count} more")),
+                        );
+                    }
+                }
+            } else {
+                let fpath = node.path.clone();
+                let is_open_active = active_path.as_ref() == Some(&node.path);
+
+                tree_list = tree_list.child(
+                    div()
+                        .id(ElementId::Name(format!("tree-file-{i}").into()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pl_4()
+                        .pr_1p5()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_open_active {
+                            theme.background
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_xs()
+                        .text_color(if is_open_active { fg } else { muted_fg })
+                        .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_path(fpath.clone(), None, window, cx);
+                        }))
+                        .child(div().truncate().child(node.name.clone())),
                 );
             }
         }
 
-        let footer = div()
-            .p_1p5()
-            .border_t_1()
-            .border_color(border)
-            .child(
+        if self.dir_tree.truncated_top > 0 {
+            let count = self.dir_tree.truncated_top;
+            tree_list = tree_list.child(
                 div()
-                    .id("pin-current-dir-btn")
-                    .w_full()
+                    .id("tree-more-top")
+                    .mx_1p5()
+                    .mt_1()
                     .px_2()
                     .py_1()
                     .rounded_sm()
+                    .bg(theme.secondary.opacity(0.55))
                     .cursor_pointer()
-                    .bg(accent.opacity(0.12))
-                    .text_xs()
-                    .text_color(accent)
-                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(muted_fg.opacity(0.75))
+                    .hover(|s| s.bg(theme.muted.opacity(0.5)).text_color(fg))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_pin_current_folder(&PinCurrentFolder, window, cx);
+                        this.on_toggle_quick_open(&ToggleQuickOpen, window, cx);
                     }))
-                    .child(if current_is_pinned {
-                        format!("★ Unpin {}", dir_basename(&self.working_dir))
-                    } else {
-                        format!("+ Pin {}", dir_basename(&self.working_dir))
-                    }),
+                    .child(format!("… +{count} more (⌘P)")),
             );
+        }
 
         div()
-            .w(px(176.0))
+            .w(px(210.0))
             .h_full()
             .border_r_1()
-            .border_color(border)
+            .border_color(border.opacity(0.75))
             .bg(bg)
             .flex()
             .flex_col()
-            .child(current_dir_bar)
             .child(header)
             .child(list)
-            .child(footer)
+            .child(dir_header)
+            .child(tree_list)
             .into_any_element()
     }
 
@@ -3217,7 +3965,7 @@ impl Workspace {
             ("Command Palette", "⌘⇧P"),
             ("Toggle Preview (Markdown / Calcit)", "⌘⇧V"),
             ("Toggle Pinned Folders Sidebar", "⌘\\"),
-            ("Toggle AI Chat (`agy` & `/RUN`)", "⌘L"),
+            ("Toggle Interaction & Tasks (AI / `$ <cmd>`)", "⌘L"),
             ("Toggle Markdown Outline (TOC)", "⌘⇧O"),
             ("Copy Buffer Coordinates", "⌘⇧C"),
             ("Keyboard Shortcuts", "⌘/"),
@@ -3582,6 +4330,8 @@ impl Render for Workspace {
             div().flex_1().into_any_element()
         };
 
+        let center_floating = self.render_center_floating_controls(cx);
+
         div()
             .relative()
             .track_focus(&self.focus_handle)
@@ -3644,12 +4394,28 @@ impl Render for Workspace {
                     .when(!self.wait_mode && self.sidebar_open, |el| {
                         el.child(self.render_pinned_sidebar(cx))
                     })
-                    .child(div().flex_1().min_w_0().h_full().child(main_content))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(main_content)
+                                    .when_some(center_floating, |el, pill| el.child(pill)),
+                            )
+                            .child(self.render_status_bar(cx)),
+                    )
                     .when(!self.wait_mode && self.ai_chat_open, |el| {
-                        el.child(self.render_ai_chat_panel(cx))
+                        el.child(self.render_interaction_rail(cx))
                     }),
             )
-            .child(self.render_status_bar(cx))
             .child(self.render_command_palette(cx))
             .child(self.render_quick_open(cx))
             .child(self.render_shortcuts_modal(cx))
@@ -3658,11 +4424,73 @@ impl Render for Workspace {
 
 fn strip_run_prefix(input: &str) -> Option<&str> {
     let trimmed = input.trim_start();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("/run") {
-        let rest = &trimmed[4..];
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim());
-        }
+    trimmed.strip_prefix('$').map(str::trim)
+}
+
+fn append_voice_segment(base: &str, seg: &str) -> String {
+    let seg_trimmed = seg.trim();
+    if seg_trimmed.is_empty() {
+        return base.to_string();
     }
-    None
+    if base.trim().is_empty() {
+        return seg_trimmed.to_string();
+    }
+    if base.ends_with('\n') || base.ends_with(' ') {
+        format!("{base}{seg_trimmed}")
+    } else {
+        format!("{base} {seg_trimmed}")
+    }
+}
+
+/// Detect when macOS Speech Recognition silently resets its rolling transcript buffer
+/// for a new utterance after a pause, so we commit the previous segment instead of wiping it.
+fn is_new_utterance_reset(prev: &str, next: &str) -> bool {
+    let prev_chars: Vec<char> = prev.trim().chars().collect();
+    let next_chars: Vec<char> = next.trim().chars().collect();
+    if prev_chars.len() < 4 || next_chars.is_empty() {
+        return false;
+    }
+    let prefix_match = prev_chars
+        .iter()
+        .zip(next_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    prefix_match == 0 && next_chars.len() * 2 <= prev_chars.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_voice_segment, is_new_utterance_reset, strip_run_prefix};
+    use crate::ai_chat::{ModelEffort, default_models, group_models};
+
+    #[::core::prelude::v1::test]
+    fn parses_dollar_run_prefix() {
+        assert_eq!(strip_run_prefix("$ ls -la"), Some("ls -la"));
+        assert_eq!(strip_run_prefix("  $echo hi"), Some("echo hi"));
+        assert_eq!(strip_run_prefix("$"), Some(""));
+        assert_eq!(strip_run_prefix("explain this file"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn appends_voice_segments_without_erasing() {
+        assert_eq!(append_voice_segment("", "你好"), "你好");
+        assert_eq!(append_voice_segment("你好", "world"), "你好 world");
+        assert!(is_new_utterance_reset("请帮我重构这个模块", "还有"));
+        assert!(!is_new_utterance_reset("请帮我重构", "请帮我重构这个模块"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn groups_models_by_base_and_resolves_medium_default() {
+        let groups = group_models(&default_models());
+        let neon = groups
+            .iter()
+            .find(|g| g.base_label == "Gemini Neon")
+            .expect("Gemini Neon group");
+        assert_eq!(
+            neon.resolve_id(ModelEffort::Medium),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(neon.resolve_id(ModelEffort::High), "gemini-4-neon-high");
+        assert_eq!(neon.resolve_id(ModelEffort::Low), "gemini-4-neon-low");
+    }
 }
