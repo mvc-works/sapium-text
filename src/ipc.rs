@@ -13,6 +13,7 @@ pub enum IpcRequest {
         files: Vec<String>,
         wait: bool,
     },
+    WorkspaceInfo,
     ListBuffers,
     BufferInfo {
         id: Option<u64>,
@@ -120,6 +121,23 @@ pub struct ChatStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSummaryDto {
+    pub name: String,
+    pub root_dir: String,
+    pub active: bool,
+    pub open_buffers: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceInfoDto {
+    pub name: String,
+    pub root_dir: String,
+    pub active_buffer: Option<BufferMeta>,
+    pub open_buffers: Vec<BufferMeta>,
+    pub workspaces: Vec<WorkspaceSummaryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok {
@@ -133,6 +151,8 @@ pub enum IpcResponse {
         buffers: Option<Vec<BufferMeta>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         chat: Option<ChatStatusDto>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceInfoDto>,
     },
     Error {
         message: String,
@@ -147,6 +167,7 @@ impl IpcResponse {
             buffer: None,
             buffers: None,
             chat: None,
+            workspace: None,
         }
     }
 
@@ -157,6 +178,7 @@ impl IpcResponse {
             buffer: Some(buffer),
             buffers: None,
             chat: None,
+            workspace: None,
         }
     }
 
@@ -167,6 +189,7 @@ impl IpcResponse {
             buffer: Some(buffer),
             buffers: None,
             chat: None,
+            workspace: None,
         }
     }
 
@@ -177,6 +200,7 @@ impl IpcResponse {
             buffer: None,
             buffers: Some(buffers),
             chat: None,
+            workspace: None,
         }
     }
 
@@ -187,6 +211,18 @@ impl IpcResponse {
             buffer: None,
             buffers: None,
             chat: Some(chat),
+            workspace: None,
+        }
+    }
+
+    pub fn ok_workspace(workspace: WorkspaceInfoDto) -> Self {
+        Self::Ok {
+            message: None,
+            text: None,
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: Some(workspace),
         }
     }
 

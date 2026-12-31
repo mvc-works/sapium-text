@@ -8,46 +8,134 @@ use serde_json::Value;
 
 use crate::logger;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatRole {
-    User,
-    Assistant,
-    System,
-}
-
-#[derive(Debug, Clone)]
-pub struct ChatMessage {
-    pub role: ChatRole,
-    pub content: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct ModelOption {
     pub id: String,
     pub label: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ModelEffort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ModelEffort {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Med",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelGroup {
+    pub base_label: String,
+    pub variants: Vec<(Option<ModelEffort>, String)>,
+}
+
+impl ModelGroup {
+    pub fn available_efforts(&self) -> Vec<ModelEffort> {
+        let mut out: Vec<ModelEffort> = self
+            .variants
+            .iter()
+            .filter_map(|(e, _)| *e)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn resolve_id(&self, preferred: ModelEffort) -> String {
+        if let Some((_, id)) = self.variants.iter().find(|(e, _)| *e == Some(preferred)) {
+            return id.clone();
+        }
+        if let Some((_, id)) = self
+            .variants
+            .iter()
+            .find(|(e, _)| *e == Some(ModelEffort::Medium))
+        {
+            return id.clone();
+        }
+        self.variants
+            .first()
+            .map(|(_, id)| id.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn parse_effort_suffix(id: &str, label: &str) -> (String, Option<ModelEffort>) {
+    let effort = if id.ends_with("-xhigh") {
+        Some(ModelEffort::XHigh)
+    } else if id.ends_with("-high") {
+        Some(ModelEffort::High)
+    } else if id.ends_with("-medium") {
+        Some(ModelEffort::Medium)
+    } else if id.ends_with("-low") {
+        Some(ModelEffort::Low)
+    } else {
+        None
+    };
+
+    let base_label = match effort {
+        Some(ModelEffort::XHigh) => label.strip_suffix(" (XHigh)").unwrap_or(label),
+        Some(ModelEffort::High) => label.strip_suffix(" (High)").unwrap_or(label),
+        Some(ModelEffort::Medium) => label.strip_suffix(" (Medium)").unwrap_or(label),
+        Some(ModelEffort::Low) => label.strip_suffix(" (Low)").unwrap_or(label),
+        None => label,
+    };
+
+    (base_label.trim().to_string(), effort)
+}
+
+pub fn group_models(models: &[ModelOption]) -> Vec<ModelGroup> {
+    let mut groups: Vec<ModelGroup> = Vec::new();
+    for m in models {
+        let (base_label, effort) = parse_effort_suffix(&m.id, &m.label);
+        if let Some(existing) = groups.iter_mut().find(|g| g.base_label == base_label) {
+            if !existing.variants.iter().any(|(_, id)| id == &m.id) {
+                existing.variants.push((effort, m.id.clone()));
+            }
+        } else {
+            groups.push(ModelGroup {
+                base_label,
+                variants: vec![(effort, m.id.clone())],
+            });
+        }
+    }
+    groups
+}
+
 pub fn default_models() -> Vec<ModelOption> {
     vec![
         ModelOption {
-            id: "gemini-4-neon-low".into(),
-            label: "Gemini Neon (Low)".into(),
-        },
-        ModelOption {
             id: "gemini-4-neon-medium".into(),
             label: "Gemini Neon (Medium)".into(),
+        },
+        ModelOption {
+            id: "gemini-4-neon-low".into(),
+            label: "Gemini Neon (Low)".into(),
         },
         ModelOption {
             id: "gemini-4-neon-high".into(),
             label: "Gemini Neon (High)".into(),
         },
         ModelOption {
+            id: "gemini-4-carbon-medium".into(),
+            label: "Gemini Carbon (Medium)".into(),
+        },
+        ModelOption {
             id: "gemini-4-carbon-low".into(),
             label: "Gemini Carbon (Low)".into(),
         },
         ModelOption {
-            id: "gemini-4-carbon-medium".into(),
-            label: "Gemini Carbon (Medium)".into(),
+            id: "gemini-4-carbon-high".into(),
+            label: "Gemini Carbon (High)".into(),
         },
         ModelOption {
             id: "claude-sonnet-5-5-medium".into(),
@@ -193,24 +281,70 @@ fn parse_models_output(stdout: &str) -> Vec<ModelOption> {
     models
 }
 
-pub fn build_agent_prompt(
-    user_prompt: &str,
-    buffer_coord: &str,
-    file_path: Option<&str>,
-    sapium_exe: &str,
-) -> String {
-    let path_line = file_path
+pub struct AgentContext {
+    pub workspace_name: String,
+    pub workspace_root: String,
+    pub buffer_coord: String,
+    pub active_title: String,
+    pub active_file_path: Option<String>,
+    pub selected_text: Option<String>,
+    pub open_buffers: Vec<String>,
+    pub sapium_exe: String,
+}
+
+pub fn build_agent_prompt(user_prompt: &str, ctx: &AgentContext) -> String {
+    let path_line = ctx
+        .active_file_path
+        .as_deref()
         .map(|p| format!("Active file path: {p}\n"))
         .unwrap_or_default();
 
+    let selection_block = match ctx.selected_text.as_deref() {
+        Some(sel) if !sel.is_empty() => {
+            const MAX_INLINE: usize = 2000;
+            if sel.len() <= MAX_INLINE {
+                format!("Active selection text:\n```\n{sel}\n```\n")
+            } else {
+                let preview: String = sel.chars().take(1200).collect();
+                format!(
+                    "Active selection text (truncated; run `\"{}\" buf read --selection` for full text):\n```\n{preview}\n...\n```\n",
+                    ctx.sapium_exe
+                )
+            }
+        }
+        _ => String::new(),
+    };
+
+    let open_list = if ctx.open_buffers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Open buffers in active workspace:\n{}\n",
+            ctx.open_buffers.join("\n")
+        )
+    };
+
     format!(
         "You are assisting the user inside Sapium Text (a live GPU text editor).\n\
-         Current buffer coordinate: {buffer_coord}\n\
+         Active workspace: {} ({})\n\
+         Active buffer: {} — {}\n\
          {path_line}\
-         Live buffer CLI binary: \"{sapium_exe}\"\n\
-         Run `\"{sapium_exe}\" skill` if you need the full CLI & JSON schema reference for reading/editing live buffers.\n\
+         {selection_block}\
+         {open_list}\
+         Live buffer CLI binary: \"{}\"\n\
+         Scope rule: By default, operate strictly within this active workspace and its active buffer (or open buffers listed above when the user names a file). Do not touch other workspaces unless explicitly requested.\n\
+         Useful CLI commands: `\"{}\" workspace --json`, `\"{}\" buf read [--selection|--lines S:E]`, `\"{}\" buf replace [--selection|--lines S:E]`, `\"{}\" skill`.\n\
          Do not run `buf save` unless the user explicitly asks to save to disk.\n\n\
-         User request:\n{user_prompt}"
+         User request:\n{user_prompt}",
+        ctx.workspace_name,
+        ctx.workspace_root,
+        ctx.active_title,
+        ctx.buffer_coord,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
     )
 }
 

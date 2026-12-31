@@ -8,6 +8,7 @@ mod logger;
 mod markdown_view;
 mod quick_open;
 mod shell_runner;
+mod voice;
 mod workspace;
 
 use std::io::Read;
@@ -43,6 +44,12 @@ enum Commands {
     Skill,
     /// Print the path to the rotating log file
     LogPath,
+    /// Inspect the active Workspace (root directory, active buffer, selection, and open buffers)
+    Workspace {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect and manipulate live editor buffers (designed for local AI Agents & scripts)
     Buf {
         #[command(subcommand)]
@@ -345,6 +352,7 @@ fn run_buf_command(action: BufAction) -> anyhow::Result<()> {
             buffer,
             buffers,
             chat,
+            ..
         } => {
             if print_text_only && let Some(t) = text {
                 print!("{t}");
@@ -390,6 +398,82 @@ fn run_buf_command(action: BufAction) -> anyhow::Result<()> {
                     b.lines,
                     b.dirty
                 );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_workspace_command(as_json: bool) -> anyhow::Result<()> {
+    let resp = ipc::send_rpc(&IpcRequest::WorkspaceInfo)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(resp, IpcResponse::Error { .. }) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Error { message } => anyhow::bail!("{message}"),
+        IpcResponse::Ok {
+            workspace: Some(ws),
+            ..
+        } => {
+            println!("workspace: {} ({})", ws.name, ws.root_dir);
+            if let Some(ab) = &ws.active_buffer {
+                let path = ab.path.as_deref().unwrap_or(&ab.title);
+                if ab.selection.start_offset != ab.selection.end_offset {
+                    println!(
+                        "active: buf:{}  L{}:C{}-L{}:C{}  {}",
+                        ab.id,
+                        ab.selection.start_line,
+                        ab.selection.start_col,
+                        ab.selection.end_line,
+                        ab.selection.end_col,
+                        path
+                    );
+                    if !ab.selection.text.is_empty() {
+                        let single_line: String = ab
+                            .selection
+                            .text
+                            .replace('\n', "\\n")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        println!("selection: {single_line}");
+                    }
+                } else {
+                    println!(
+                        "active: buf:{}  L{}:C{}  {}",
+                        ab.id, ab.cursor.line, ab.cursor.col, path
+                    );
+                }
+            }
+            if !ws.open_buffers.is_empty() {
+                println!("open buffers ({}):", ws.open_buffers.len());
+                for b in &ws.open_buffers {
+                    let marker = if b.active { "*" } else { " " };
+                    let dirty = if b.dirty { " [dirty]" } else { "" };
+                    let path = b.path.as_deref().unwrap_or(&b.title);
+                    println!("{marker} buf:{:<3} {}{}", b.id, path, dirty);
+                }
+            }
+            if ws.workspaces.len() > 1 {
+                println!("workspaces ({}):", ws.workspaces.len());
+                for w in &ws.workspaces {
+                    let marker = if w.active { "*" } else { " " };
+                    println!(
+                        "{marker} {} ({}, {} open)",
+                        w.name, w.root_dir, w.open_buffers
+                    );
+                }
+            }
+            Ok(())
+        }
+        IpcResponse::Ok { message, .. } => {
+            if let Some(m) = message {
+                println!("{m}");
             }
             Ok(())
         }
@@ -463,6 +547,14 @@ fn main() {
         }
         Some(Commands::LogPath) => {
             println!("{}", logger::log_file_path().display());
+            return;
+        }
+        Some(Commands::Workspace { json }) => {
+            if let Err(err) = run_workspace_command(json) {
+                logger::error("cli", format!("workspace command failed: {err}"));
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
             return;
         }
         Some(Commands::Buf { action }) => {
