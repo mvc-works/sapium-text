@@ -42,13 +42,88 @@ Coordinate conventions:
 All `buf` and `workspace` subcommands accept `--json` for structured machine-readable output and exit with code `0` on success or `1` on error.
 By default, all `buf` commands target the **currently active Workspace** (the active top-bar workspace) and its open buffers.
 
-### 0. Inspect Active Workspace & Selection Context
+### 0. Live Context Snapshot & Reference IDs (`sapium context` / `sapium ctx`)
+
+```bash
+sapium context [--json]
+sapium ctx [--json]
+```
+
+Returns the complete live state of Sapium Text in one call: active workspace (`ws:N`), context-sensitive `active_dir` (the active Directory View's folder when a directory buffer is selected, otherwise `workspace_root`), active tab (`buf:N`), active feature (`text_editor`, `markdown_preview`, `calcit_viewer`, `cirru_preview`, `env_preview`, `dir_view`, `binary_view`), feature-specific details (active Directory View `filter (...)` query, query errors, selected item, visible `entry:1..N`, Calcit open panels & selected AST node, binary/Wasm/media info, `.env` key names without values), composer `ai`/`cmd` mode, all open tabs, and all tasks (`task:N`).
+
+**Reference ID Conventions**:
+- `ws:<N>` — Top-bar Workspace (`ws:1`, `ws:2`, ...)
+- `buf:<id>` — Open tab/buffer/view (`buf:1`, `buf:2`; accepted by all `sapium buf` commands alongside `#id` or `id`)
+- `buf:<id>#L<l>:C<c>` — Cursor/selection coordinate inside a text buffer
+- `entry:<N>` — 1-based visible item in the active Directory View (`sapium dir open entry:1`)
+- `def:<ns/name>` / `buf:<id>#def:<ns/name>@<path>` — Open definition & selected Cirru AST node in Calcit Viewer
+- `env:<line>:<KEY>` — Safe `.env` key metadata (values are never exposed)
+- `hex:0x<offset>` — Current Hex View offset in Binary Preview
+- `task:<id>` — Shell or AI task in the right-hand Tasks rail
 
 ```bash
 sapium workspace [--json]
 ```
 
 Returns the active workspace name & root directory, the active buffer (including cursor position and `selection` range + `selection.text`), all open buffers in the active workspace, and the list of all top-bar workspaces.
+
+### 0.5. Query Directories & Drive the Live Directory View (Structured Cirru Query Language)
+
+Always write directory queries in **canonical single-line parenthesized `filter (...) (...)` syntax** (multi-line indented `filter` is also accepted and automatically canonicalized to single-line):
+
+```bash
+# Query files/folders using structured Cirru syntax (standalone or defaults to active workspace root)
+sapium dir query [PATH] -q "filter (ext rs md) (between 2026-12-15 2026-12-31) (size > 1kb) (sort mtime desc) (limit 20)" [--json]
+
+# Open/focus the live GUI Directory View and apply mode & structured Cirru query on screen
+sapium dir view [PATH] [--mode recent|columns|tree] -q "filter (type video) (within 1d) (sort mtime desc)" [--dotfiles true|false] [--clear] [--json]
+
+# Inspect the active open Directory View's current query, errors, and numbered entries (entry:1..N)
+sapium dir status [--json]
+
+# Open an entry from the active Directory View by reference ID (`entry:1`, `1`, `selected`) or relative path
+sapium dir open entry:1 [--json]
+```
+
+**Structured Cirru Directory Query Clauses** (every clause inside `filter` is wrapped in parentheses `(...)`):
+- Top-level wrapper: `filter (<clause1>) (<clause2>) ...`
+- Combinators: `(all)`, `(and (<p1>) (<p2>))`, `(or (<p1>) (<p2>))`, `(not (<p>))`
+- Entry & type: `(kind file|dir)`, `(ext rs md)`, `(type video|audio|image|wasm|binary|archive|code|text|pdf|rust|markdown|cirru|env|...)`
+- Name & path: `(name <substr_or_glob>...)`, `(path <substr_or_glob>...)`, `(prefix <s>)`, `(suffix <s>)`, `(depth <= 2)`
+- Size: `(size > 10kb)` or `(size 1kb 5mb)` (units: `b`, `kb`, `mb`, `gb`)
+- Date & time:
+  - `(within 24h)` / `(within 7d)` / `(older 30d)` (units: `s`, `m`, `h`, `d`, `w`, `mo`, `y`)
+  - `(on today)` / `(on yesterday)` / `(on 2026-12-31)` (full local calendar day)
+  - `(after 2026-12-15)` / `(before 2026-12-31)`
+  - `(between 2026-12-01 today)` (date-only end bounds are inclusive to `23:59:59` local time)
+- Directives: `(sort mtime desc)` (also accepts `(sort by time desc)`), `(limit 20)`, `(dotfiles true)`.
+
+### 0.6. Delegated Command Tasks (`sapium task ...`)
+
+AI tasks (or scripts) can delegate shell commands, dev servers, and builds to Sapium Text so their status cards and live-streaming `.md` log buffers remain visible to the user, and can be inspected, stopped, or restarted by task ID (`1`, `#1`, or `task:1`):
+
+```bash
+# Start a command task in Sapium Text (returns immediately; optionally open its live log buffer)
+sapium task run "npm run dev" [--cwd /path/to/dir] [--open-buffer] [--json]
+
+# List all tasks in the active workspace (IDs, status, PID, open buffer ID)
+sapium task list [--json]
+
+# Read stdout/stderr logs of a task (raw text by default, or --json)
+sapium task logs 1 [--tail 50] [--json]
+
+# Restart a command task in place (kills old process group, keeps task ID & open log buffer)
+sapium task restart 1 [--open-buffer] [--json]
+
+# Stop a running task (terminates its entire Unix process group)
+sapium task stop 1 [--json]
+
+# Open/focus a task's live-synced .md log buffer in the center pane
+sapium task open 1 [--json]
+
+# Remove a task card (stops it first if running)
+sapium task remove 1 [--json]
+```
 
 ### 1. List Open Buffers (Active Workspace)
 
@@ -75,6 +150,8 @@ sapium buf read [id] [--lines START:END] [--selection] [--json]
 - Without `--json`: prints raw text directly to stdout (no extra trailing newline added).
 - `--lines START:END`: reads 1-based inclusive lines `START` through `END`.
 - `--selection`: reads only the currently selected text.
+- **`.env` Secret Protection**: Buffers matching `.env`, `.env.*`, or `*.env` are marked `protected: true`. Attempting to read them via `buf read` returns `[PROTECTED: .env — secret values are hidden and cannot be read via CLI or AI]`, and `selection.text` in `buf info` / `buf list` / `workspace` is redacted to the same marker.
+- **Binary Files**: Binary buffers open in read-only preview mode (Video/Audio system playback, Wasm inspector, Image preview, or Hex View); `buf read` returns `[BINARY FILE — preview only; cannot read as UTF-8 text]` and write/replace/insert/save requests are rejected.
 
 ### 4. Replace a Range or Selection (Preferred for Edits)
 
