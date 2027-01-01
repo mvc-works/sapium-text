@@ -115,6 +115,62 @@ impl CalcitViewerView {
         self.snapshot.is_some()
     }
 
+    pub fn context_info(
+        &self,
+        tab_id: u64,
+    ) -> (bool, Option<String>, Vec<String>, Option<String>, Option<String>) {
+        if let Some(snap) = self.snapshot.as_ref() {
+            let pkg = Some(snap.package.clone());
+            let panels: Vec<String> = self
+                .open_panels
+                .iter()
+                .map(|id| format!("def:{id}"))
+                .collect();
+            let (sel_ref, sel_expr) = match &self.selected_node {
+                Some((panel_idx, path)) => {
+                    if let Some(def_id) = self.open_panels.get(*panel_idx) {
+                        let ref_str = if path.is_empty() {
+                            format!("buf:{tab_id}#def:{def_id}")
+                        } else {
+                            format!("buf:{tab_id}#def:{def_id}@{path}")
+                        };
+                        let expr = snap
+                            .lookup_def(def_id)
+                            .and_then(|d| lookup_cirru_path(&d.code, path))
+                            .map(|n| format_cirru_inline_preview(n, 160));
+                        (Some(ref_str), expr)
+                    } else {
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
+            (true, pkg, panels, sel_ref, sel_expr)
+        } else {
+            let (sel_ref, sel_expr) = match &self.selected_node {
+                Some((_, path)) if !path.is_empty() => {
+                    let ref_str = format!("buf:{tab_id}#expr:{path}");
+                    let expr = cirru_parser::parse(&self.last_source).ok().and_then(|nodes| {
+                        let mut parts = path.split('.');
+                        let root_idx: usize = parts.next()?.parse().ok()?;
+                        let mut cur = nodes.get(root_idx)?;
+                        for seg in parts {
+                            let idx: usize = seg.parse().ok()?;
+                            match cur {
+                                Cirru::List(xs) => cur = xs.get(idx)?,
+                                Cirru::Leaf(_) => return None,
+                            }
+                        }
+                        Some(format_cirru_inline_preview(cur, 160))
+                    });
+                    (Some(ref_str), expr)
+                }
+                _ => (None, None),
+            };
+            (false, None, Vec::new(), sel_ref, sel_expr)
+        }
+    }
+
     pub fn sync_source(&mut self, source: &str) {
         if self.last_source == source {
             return;
@@ -1440,6 +1496,54 @@ fn render_plain_cirru(
                     .child(err.format_detailed(Some(source))),
             )
             .into_any_element(),
+    }
+}
+
+fn lookup_cirru_path<'a>(root: &'a Cirru, dot_path: &str) -> Option<&'a Cirru> {
+    if dot_path.is_empty() {
+        return Some(root);
+    }
+    let mut cur = root;
+    for seg in dot_path.split('.') {
+        let idx: usize = seg.parse().ok()?;
+        match cur {
+            Cirru::List(xs) => cur = xs.get(idx)?,
+            Cirru::Leaf(_) => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn format_cirru_inline_inner(node: &Cirru, out: &mut String, max_len: usize) {
+    if out.len() >= max_len {
+        return;
+    }
+    match node {
+        Cirru::Leaf(s) => out.push_str(s.as_ref()),
+        Cirru::List(xs) => {
+            out.push('(');
+            for (i, child) in xs.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                format_cirru_inline_inner(child, out, max_len);
+                if out.len() >= max_len {
+                    break;
+                }
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn format_cirru_inline_preview(node: &Cirru, max_len: usize) -> String {
+    let mut out = String::new();
+    format_cirru_inline_inner(node, &mut out, max_len);
+    if out.len() > max_len {
+        let truncated: String = out.chars().take(max_len.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    } else {
+        out
     }
 }
 

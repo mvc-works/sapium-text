@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,11 +16,15 @@ use crate::ai_chat::{
     AgentContext, ChatEvent, ModelEffort, ModelGroup, ModelOption, RunningChat, build_agent_prompt,
     default_models, fetch_agy_models_async, group_models, spawn_agy_turn,
 };
+use crate::binary_view::{BinaryKind, BinaryPreviewView, probe_binary_file};
 use crate::bookmarks::{DirectoryBookmarks, dir_basename, short_dir_label};
 use crate::cirru_view::CalcitViewerView;
+use crate::dir_view::{DirViewEvent, DirViewMode, DirectoryView, format_file_size, reveal_in_finder};
+use crate::env_view::{ENV_PROTECTED_MARKER, EnvPreviewView, is_env_file};
 use crate::ipc::{
-    BufferMeta, ChatMessageDto, ChatStatusDto, CursorCoord, IncomingIpc, InsertPosition,
-    IpcRequest, IpcResponse, ReplaceTarget, RpcResponder, SelectionCoord, WaitHandle,
+    ActiveFeatureStateDto, BufferMeta, ChatMessageDto, ChatStatusDto, ComposerContextDto,
+    ContextSnapshotDto, CursorCoord, IncomingIpc, InsertPosition, IpcRequest, IpcResponse,
+    ReplaceTarget, RpcResponder, SelectionCoord, TabSummaryDto, TaskInfoDto, WaitHandle,
     WorkspaceInfoDto, WorkspaceSummaryDto, byte_offset_to_line_col, line_range_to_byte_range,
 };
 use crate::logger;
@@ -30,17 +35,6 @@ use crate::quick_open::{
 };
 use crate::shell_runner::{RunningShell, ShellEvent, spawn_shell_command};
 use crate::voice::{RunningVoice, VoiceEvent, spawn_voice_dictation};
-
-const WELCOME_MARKDOWN: &str = r#"# Sapium Text
-
-Fast, quiet, GPU-accelerated editor.
-
-- `⌘P` — Open file (`/` to jump folders)
-- `⌘⇧P` — Command palette
-- `⌘⇧V` — Toggle preview (Markdown & `.cirru`)
-- `⌘L` — Tasks & Interaction (AI or `$ <cmd>`)
-- `⌘/` — All shortcuts
-"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
@@ -62,25 +56,32 @@ pub enum PreviewMode {
     Auto,
     Cirru,
     Markdown,
+    Env,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedPreview {
     Cirru,
     Markdown,
+    Env,
 }
 
 struct TabDoc {
     id: u64,
     path: Option<PathBuf>,
     title: SharedString,
+    is_scratch: bool,
     editor: Entity<EditorState>,
     calcit_viewer: Entity<CalcitViewerView>,
+    env_viewer: Entity<EnvPreviewView>,
+    dir_viewer: Option<Entity<DirectoryView>>,
+    binary_viewer: Option<Entity<BinaryPreviewView>>,
     saved_content: String,
     disk_mtime: Option<SystemTime>,
     disk_len: u64,
     wait_handles: Vec<WaitHandle>,
     _subscription: Subscription,
+    _dir_subscription: Option<Subscription>,
 }
 
 fn file_disk_stamp(path: &Path) -> (Option<SystemTime>, u64) {
@@ -91,19 +92,40 @@ fn file_disk_stamp(path: &Path) -> (Option<SystemTime>, u64) {
 }
 
 impl TabDoc {
+    fn is_dir(&self) -> bool {
+        self.dir_viewer.is_some()
+    }
+
+    fn is_binary(&self) -> bool {
+        self.binary_viewer.is_some()
+    }
+
     fn is_dirty(&self, cx: &App) -> bool {
+        if self.is_dir() || self.is_binary() {
+            return false;
+        }
         self.editor.read(cx).value().as_ref() != self.saved_content.as_str()
     }
 
+    fn is_protected_env(&self) -> bool {
+        !self.is_dir() && !self.is_binary() && is_env_file(self.path.as_deref(), self.title.as_ref())
+    }
+
     fn resolved_preview(&self, mode: PreviewMode, cx: &App) -> Option<ResolvedPreview> {
+        if self.is_dir() || self.is_binary() || self.is_scratch {
+            return None;
+        }
         match mode {
             PreviewMode::Cirru => Some(ResolvedPreview::Cirru),
             PreviewMode::Markdown => Some(ResolvedPreview::Markdown),
+            PreviewMode::Env => Some(ResolvedPreview::Env),
             PreviewMode::Auto => {
                 if is_cirru_path(self.path.as_deref()) || self.calcit_viewer.read(cx).is_snapshot() {
                     Some(ResolvedPreview::Cirru)
                 } else if is_markdown_tab(self.path.as_deref(), self.title.as_ref()) {
                     Some(ResolvedPreview::Markdown)
+                } else if self.is_protected_env() {
+                    Some(ResolvedPreview::Env)
                 } else {
                     None
                 }
@@ -140,6 +162,20 @@ enum TaskStatus {
     Running,
     Done(i32),
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTaskConfirm {
+    Stop(u64),
+    Close(u64),
+}
+
+impl PendingTaskConfirm {
+    fn task_id(self) -> u64 {
+        match self {
+            Self::Stop(id) | Self::Close(id) => id,
+        }
+    }
 }
 
 struct InteractionTask {
@@ -235,6 +271,40 @@ impl InteractionTask {
         meta
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.shell_runner.as_ref().and_then(|r| r.pid())
+    }
+
+    fn to_dto(&self) -> TaskInfoDto {
+        let kind = match self.kind {
+            TaskKind::Ai => "ai",
+            TaskKind::Run => "cmd",
+        };
+        let (status, exit_code) = match self.status {
+            TaskStatus::Running => ("running", None),
+            TaskStatus::Done(code) => ("done", Some(code)),
+            TaskStatus::Failed => ("failed", None),
+        };
+        TaskInfoDto {
+            ref_id: format!("task:{}", self.id),
+            id: self.id,
+            kind: kind.to_string(),
+            title: self.title.clone(),
+            cwd: self.cwd.display().to_string(),
+            status: status.to_string(),
+            exit_code,
+            pid: self.pid(),
+            output_buffer_id: self.output_tab_id,
+            output_bytes: self.output.len(),
+            output_lines: if self.output.is_empty() {
+                0
+            } else {
+                self.output.lines().count()
+            },
+            tail: self.tail_preview(5),
+        }
+    }
+
     fn buffer_title(&self) -> String {
         let prefix = match self.kind {
             TaskKind::Ai => "ai",
@@ -250,7 +320,7 @@ struct WorkspaceSpace {
     active_tab: usize,
     layout: LayoutMode,
     dir_tree: DirTree,
-    collapsed_dirs: HashSet<PathBuf>,
+    expanded_dirs: HashSet<PathBuf>,
     tasks: Vec<InteractionTask>,
     ai_conversation_id: Option<String>,
 }
@@ -263,7 +333,7 @@ impl WorkspaceSpace {
             active_tab: 0,
             layout: LayoutMode::Buffer,
             dir_tree: DirTree::default(),
-            collapsed_dirs: HashSet::new(),
+            expanded_dirs: HashSet::new(),
             tasks: Vec::new(),
             ai_conversation_id: None,
         }
@@ -287,7 +357,7 @@ pub struct Workspace {
     working_dir: PathBuf,
     bookmarks: DirectoryBookmarks,
     dir_tree: DirTree,
-    collapsed_dirs: HashSet<PathBuf>,
+    expanded_dirs: HashSet<PathBuf>,
     sidebar_open: bool,
     quick_open_open: bool,
     quick_open_state: Entity<CommandState>,
@@ -297,7 +367,10 @@ pub struct Workspace {
     quick_dir_matches: Vec<DirCandidate>,
     tasks: Vec<InteractionTask>,
     next_task_id: u64,
+    tasks_scroll_handle: ScrollHandle,
+    pending_task_confirm: Option<PendingTaskConfirm>,
     ai_chat_open: bool,
+    composer_cmd_mode: bool,
     ai_input: Entity<TextareaState>,
     ai_conversation_id: Option<String>,
     ai_models: Vec<ModelOption>,
@@ -314,6 +387,40 @@ pub struct Workspace {
     _ai_input_sub: Subscription,
     focus_handle: FocusHandle,
     status_message: Option<SharedString>,
+}
+
+fn set_textarea_value_cursor_end(
+    input: &mut TextareaState,
+    value: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let value: SharedString = value.into();
+    if input.value() != value {
+        input.select_all(window, cx);
+        input.replace(value, window, cx);
+    }
+    let end = input.text().len();
+    if input.selected_range() != (end..end) {
+        input.set_selected_range(end..end, cx);
+    }
+}
+
+fn set_editor_value_cursor_end(
+    state: &mut EditorState,
+    value: String,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    if state.value().as_ref() != value.as_str() {
+        state.select_all(window, cx);
+        state.replace(value, window, cx);
+    } else {
+        let end = state.text().len();
+        if state.selected_range() != (end..end) {
+            state.set_selected_range(end..end, cx);
+        }
+    }
 }
 
 impl Workspace {
@@ -422,15 +529,17 @@ impl Workspace {
 
         let initial_models = default_models();
         let initial_groups = group_models(&initial_models);
-        let initial_base = initial_groups
-            .first()
+        let default_group = initial_groups
+            .iter()
+            .find(|g| g.base_label.to_ascii_lowercase().contains("helium"))
+            .or_else(|| initial_groups.first());
+        let initial_base = default_group
             .map(|g| g.base_label.clone())
-            .unwrap_or_else(|| "Gemini Neon".into());
+            .unwrap_or_else(|| "Gemini Helium".into());
         let initial_effort = ModelEffort::Medium;
-        let initial_model_id = initial_groups
-            .first()
+        let initial_model_id = default_group
             .map(|g| g.resolve_id(initial_effort))
-            .unwrap_or_else(|| "gemini-4-neon-medium".into());
+            .unwrap_or_else(|| "gemini-helium-medium".into());
 
         let mut ws = Self {
             wait_mode,
@@ -449,7 +558,7 @@ impl Workspace {
             working_dir: canonical_working,
             bookmarks,
             dir_tree,
-            collapsed_dirs: HashSet::new(),
+            expanded_dirs: HashSet::new(),
             sidebar_open: !wait_mode,
             quick_open_open: false,
             quick_open_state,
@@ -459,7 +568,10 @@ impl Workspace {
             quick_dir_matches: Vec::new(),
             tasks: Vec::new(),
             next_task_id: 1,
+            tasks_scroll_handle: ScrollHandle::new(),
+            pending_task_confirm: None,
             ai_chat_open: !wait_mode,
+            composer_cmd_mode: false,
             ai_input,
             ai_conversation_id: None,
             ai_models: initial_models,
@@ -479,11 +591,8 @@ impl Workspace {
         };
 
         if initial_files.is_empty() {
-            if wait_mode {
-                ws.open_untitled_with_content("untitled.txt", "", window, cx);
-            } else {
-                ws.open_untitled_with_content("welcome.md", WELCOME_MARKDOWN, window, cx);
-            }
+            ws.open_or_focus_scratch_buffer(window, cx);
+            ws.status_message = None;
         } else {
             for path in initial_files {
                 ws.open_path(path, None, window, cx);
@@ -559,7 +668,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if files.is_empty() {
-            let id = self.open_untitled_with_content("untitled.md", "", window, cx);
+            let id = self.open_or_focus_scratch_buffer(window, cx);
             if let Some(handle) = wait_handle
                 && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
             {
@@ -580,8 +689,79 @@ impl Workspace {
         }
     }
 
+    fn tab_feature_kind(&self, idx: usize, cx: &App) -> &'static str {
+        let Some(tab) = self.tabs.get(idx) else {
+            return "none";
+        };
+        if tab.is_dir() {
+            return "dir_view";
+        }
+        if tab.is_binary() {
+            return "binary_view";
+        }
+        if idx == self.active_tab && self.layout == LayoutMode::Preview {
+            return match tab.resolved_preview(self.preview_mode, cx) {
+                Some(ResolvedPreview::Markdown) => "markdown_preview",
+                Some(ResolvedPreview::Cirru) => {
+                    if tab.calcit_viewer.read(cx).is_snapshot() {
+                        "calcit_viewer"
+                    } else {
+                        "cirru_preview"
+                    }
+                }
+                Some(ResolvedPreview::Env) => "env_preview",
+                None => "text_editor",
+            };
+        }
+        "text_editor"
+    }
+
+    fn linked_task_ref_for_tab(&self, tab_id: u64) -> Option<String> {
+        self.tasks
+            .iter()
+            .find(|t| t.output_tab_id == Some(tab_id))
+            .map(|t| format!("task:{}", t.id))
+    }
+
     fn tab_meta(&self, idx: usize, cx: &App) -> BufferMeta {
         let tab = &self.tabs[idx];
+        let view_kind = self.tab_feature_kind(idx, cx).to_string();
+        let ref_id = format!("buf:{}", tab.id);
+        if tab.is_dir() || tab.is_binary() {
+            return BufferMeta {
+                ref_id,
+                id: tab.id,
+                active: idx == self.active_tab,
+                view_kind,
+                title: tab.title.to_string(),
+                path: tab.path.as_ref().map(|p| p.display().to_string()),
+                dirty: false,
+                temporary: false,
+                protected: false,
+                lines: 0,
+                chars: 0,
+                bytes: if tab.is_binary() {
+                    tab.disk_len as usize
+                } else {
+                    0
+                },
+                cursor: CursorCoord {
+                    line: 1,
+                    col: 1,
+                    offset: 0,
+                },
+                selection: SelectionCoord {
+                    start_offset: 0,
+                    end_offset: 0,
+                    start_line: 1,
+                    start_col: 1,
+                    end_line: 1,
+                    end_col: 1,
+                    text: String::new(),
+                },
+            };
+        }
+        let protected = tab.is_protected_env();
         let ed = tab.editor.read(cx);
         let value = ed.value();
         let text = value.as_ref();
@@ -589,13 +769,26 @@ impl Workspace {
         let sel = ed.selected_range();
         let (start_line, start_col) = byte_offset_to_line_col(text, sel.start);
         let (end_line, end_col) = byte_offset_to_line_col(text, sel.end);
+        let sel_text = if protected {
+            if sel.start != sel.end {
+                ENV_PROTECTED_MARKER.to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            ed.selected_text().to_string()
+        };
 
         BufferMeta {
+            ref_id,
             id: tab.id,
             active: idx == self.active_tab,
+            view_kind,
             title: tab.title.to_string(),
             path: tab.path.as_ref().map(|p| p.display().to_string()),
             dirty: tab.is_dirty(cx),
+            temporary: tab.is_scratch,
+            protected,
             lines: text.lines().count().max(1),
             chars: text.chars().count(),
             bytes: text.len(),
@@ -611,32 +804,409 @@ impl Workspace {
                 start_col,
                 end_line,
                 end_col,
-                text: ed.selected_text().to_string(),
+                text: sel_text,
             },
         }
     }
 
     fn format_active_coord(&self, cx: &App) -> Option<String> {
-        if self.active_tab >= self.tabs.len() {
-            return None;
+        let tab = self.tabs.get(self.active_tab)?;
+        let feature = self.tab_feature_kind(self.active_tab, cx);
+        match feature {
+            "dir_view" => {
+                if let Some(dv) = &tab.dir_viewer {
+                    let view = dv.read(cx);
+                    let q = view.active_query_text();
+                    let base = view.short_status_label(SystemTime::now());
+                    if q.is_empty() {
+                        Some(format!("buf:{} [{base}]", tab.id))
+                    } else {
+                        Some(format!("buf:{} [{base} query=\"{q}\"]", tab.id))
+                    }
+                } else {
+                    Some(format!("buf:{} [dir_view]", tab.id))
+                }
+            }
+            "binary_view" => {
+                if let Some(bv) = &tab.binary_viewer {
+                    Some(format!("buf:{} [{}]", tab.id, bv.read(cx).short_status_label()))
+                } else {
+                    Some(format!("buf:{} [binary_view]", tab.id))
+                }
+            }
+            "env_preview" => {
+                let mode = tab.env_viewer.read(cx).mask_mode_str();
+                Some(format!("buf:{} [env_preview:{mode}]", tab.id))
+            }
+            "calcit_viewer" | "cirru_preview" => {
+                let (_, _, _, sel_ref, _) = tab.calcit_viewer.read(cx).context_info(tab.id);
+                if let Some(sr) = sel_ref {
+                    Some(sr)
+                } else {
+                    Some(format!("buf:{} [{feature}]", tab.id))
+                }
+            }
+            "markdown_preview" => Some(format!("buf:{} [markdown_preview]", tab.id)),
+            _ => {
+                let meta = self.tab_meta(self.active_tab, cx);
+                if meta.selection.start_offset != meta.selection.end_offset {
+                    Some(format!(
+                        "buf:{} L{}:C{}-L{}:C{} (bytes {}..{})",
+                        meta.id,
+                        meta.selection.start_line,
+                        meta.selection.start_col,
+                        meta.selection.end_line,
+                        meta.selection.end_col,
+                        meta.selection.start_offset,
+                        meta.selection.end_offset,
+                    ))
+                } else {
+                    Some(format!(
+                        "buf:{} L{}:C{} (byte {})",
+                        meta.id, meta.cursor.line, meta.cursor.col, meta.cursor.offset
+                    ))
+                }
+            }
         }
-        let meta = self.tab_meta(self.active_tab, cx);
-        if meta.selection.start_offset != meta.selection.end_offset {
-            Some(format!(
-                "buf:{} L{}:C{}-L{}:C{} (bytes {}..{})",
-                meta.id,
-                meta.selection.start_line,
-                meta.selection.start_col,
-                meta.selection.end_line,
-                meta.selection.end_col,
-                meta.selection.start_offset,
-                meta.selection.end_offset,
-            ))
-        } else {
-            Some(format!(
-                "buf:{} L{}:C{} (byte {})",
-                meta.id, meta.cursor.line, meta.cursor.col, meta.cursor.offset
-            ))
+    }
+
+    fn effective_active_dir(&self, cx: &App) -> PathBuf {
+        let dir_view_dir = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.dir_viewer.as_ref())
+            .map(|dv| dv.read(cx).active_directory());
+        resolve_effective_active_dir(&self.working_dir, dir_view_dir.as_deref())
+    }
+
+    fn context_snapshot_dto(&self, cx: &App) -> ContextSnapshotDto {
+        let now = SystemTime::now();
+        let workspace_ref = format!("ws:{}", self.active_space + 1);
+        let workspace_name = dir_basename(&self.working_dir);
+        let workspace_root = self.working_dir.display().to_string();
+        let active_dir = self.effective_active_dir(cx).display().to_string();
+
+        let (active_tab_ref, active_feature, feature_state) =
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                let tab_ref = format!("buf:{}", tab.id);
+                let feature = self.tab_feature_kind(self.active_tab, cx);
+                let state = match feature {
+                    "dir_view" => {
+                        if let Some(dv) = &tab.dir_viewer {
+                            ActiveFeatureStateDto::DirView(dv.read(cx).status_dto(tab.id, now))
+                        } else {
+                            ActiveFeatureStateDto::None
+                        }
+                    }
+                    "binary_view" => {
+                        if let Some(bv) = &tab.binary_viewer {
+                            bv.read(cx)
+                                .context_info(tab_ref.clone(), tab.title.to_string())
+                        } else {
+                            ActiveFeatureStateDto::None
+                        }
+                    }
+                    "env_preview" => {
+                        let (mask_mode, entry_count, sensitive_count, keys) =
+                            tab.env_viewer.read(cx).context_info();
+                        ActiveFeatureStateDto::EnvPreview {
+                            tab_ref: tab_ref.clone(),
+                            title: tab.title.to_string(),
+                            path: tab.path.as_ref().map(|p| p.display().to_string()),
+                            protected: true,
+                            mask_mode: mask_mode.to_string(),
+                            entry_count,
+                            sensitive_count,
+                            keys,
+                        }
+                    }
+                    "calcit_viewer" | "cirru_preview" => {
+                        let (is_snapshot, package, open_panels, selected_ref, selected_expr) =
+                            tab.calcit_viewer.read(cx).context_info(tab.id);
+                        ActiveFeatureStateDto::CirruView {
+                            tab_ref: tab_ref.clone(),
+                            title: tab.title.to_string(),
+                            path: tab.path.as_ref().map(|p| p.display().to_string()),
+                            is_snapshot,
+                            package,
+                            open_panels,
+                            selected_ref,
+                            selected_expr,
+                        }
+                    }
+                    "markdown_preview" => {
+                        let src = tab.editor.read(cx).value();
+                        let headings: Vec<String> = src
+                            .lines()
+                            .filter(|l| l.trim_start().starts_with('#'))
+                            .take(30)
+                            .map(|l| l.trim().to_string())
+                            .collect();
+                        ActiveFeatureStateDto::MarkdownPreview {
+                            tab_ref: tab_ref.clone(),
+                            title: tab.title.to_string(),
+                            path: tab.path.as_ref().map(|p| p.display().to_string()),
+                            dirty: tab.is_dirty(cx),
+                            linked_task_ref: self.linked_task_ref_for_tab(tab.id),
+                            outline_open: self.show_outline,
+                            lines: src.lines().count().max(1),
+                            headings,
+                        }
+                    }
+                    _ => {
+                        let meta = self.tab_meta(self.active_tab, cx);
+                        let coord_ref = if meta.selection.start_offset != meta.selection.end_offset {
+                            format!(
+                                "buf:{}#L{}:C{}-L{}:C{}",
+                                meta.id,
+                                meta.selection.start_line,
+                                meta.selection.start_col,
+                                meta.selection.end_line,
+                                meta.selection.end_col
+                            )
+                        } else {
+                            format!("buf:{}#L{}:C{}", meta.id, meta.cursor.line, meta.cursor.col)
+                        };
+                        ActiveFeatureStateDto::TextEditor {
+                            tab_ref: tab_ref.clone(),
+                            coord_ref,
+                            title: meta.title,
+                            path: meta.path,
+                            dirty: meta.dirty,
+                            temporary: tab.is_scratch,
+                            protected: meta.protected,
+                            linked_task_ref: self.linked_task_ref_for_tab(tab.id),
+                            lines: meta.lines,
+                            bytes: meta.bytes,
+                            cursor: meta.cursor,
+                            selection: meta.selection,
+                        }
+                    }
+                };
+                (Some(tab_ref), feature.to_string(), state)
+            } else {
+                (None, "none".to_string(), ActiveFeatureStateDto::None)
+            };
+
+        let open_tabs: Vec<TabSummaryDto> = (0..self.tabs.len())
+            .map(|i| {
+                let tab = &self.tabs[i];
+                let feature = self.tab_feature_kind(i, cx).to_string();
+                let linked_task_ref = self.linked_task_ref_for_tab(tab.id);
+                let detail = if let Some(dv) = &tab.dir_viewer {
+                    let view = dv.read(cx);
+                    let base = view.short_status_label(now);
+                    let q = view.active_query_text();
+                    if q.is_empty() {
+                        base
+                    } else {
+                        format!("{base} query=\"{q}\"")
+                    }
+                } else if let Some(bv) = &tab.binary_viewer {
+                    format!(
+                        "{} ({})",
+                        bv.read(cx).short_status_label(),
+                        format_file_size(tab.disk_len)
+                    )
+                } else if tab.is_protected_env() {
+                    let (mode, count, _, _) = tab.env_viewer.read(cx).context_info();
+                    format!("env ({count} keys, {mode})")
+                } else {
+                    let m = self.tab_meta(i, cx);
+                    format!("L{}:C{} ({} lines)", m.cursor.line, m.cursor.col, m.lines)
+                };
+                TabSummaryDto {
+                    ref_id: format!("buf:{}", tab.id),
+                    id: tab.id,
+                    active: i == self.active_tab,
+                    feature,
+                    title: tab.title.to_string(),
+                    path: tab.path.as_ref().map(|p| p.display().to_string()),
+                    dirty: tab.is_dirty(cx),
+                    temporary: tab.is_scratch,
+                    protected: tab.is_protected_env(),
+                    linked_task_ref,
+                    detail,
+                }
+            })
+            .collect();
+
+        let current_input = self.ai_input.read(cx).value();
+        let composer_is_cmd =
+            self.composer_cmd_mode || strip_run_prefix(current_input.as_ref()).is_some();
+        let composer = ComposerContextDto {
+            rail_open: self.ai_chat_open,
+            mode: if composer_is_cmd { "cmd" } else { "ai" }.to_string(),
+            model: self.ai_selected_model.clone(),
+            voice_listening: self.voice_running.is_some(),
+            draft_non_empty: !current_input.trim().is_empty(),
+        };
+
+        let tasks: Vec<TaskInfoDto> = self.tasks.iter().map(|t| t.to_dto()).collect();
+        let workspaces = self
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(idx, space)| {
+                let active = idx == self.active_space;
+                let dir = if active {
+                    &self.working_dir
+                } else {
+                    &space.root_dir
+                };
+                let count = if active {
+                    self.tabs.len()
+                } else {
+                    space.tabs.len()
+                };
+                WorkspaceSummaryDto {
+                    ref_id: format!("ws:{}", idx + 1),
+                    name: dir_basename(dir),
+                    root_dir: dir.display().to_string(),
+                    active,
+                    pinned: self.bookmarks.is_pinned(dir),
+                    open_buffers: count,
+                }
+            })
+            .collect();
+
+        ContextSnapshotDto {
+            workspace_ref,
+            workspace_name,
+            workspace_root,
+            active_dir,
+            active_tab_ref,
+            active_feature,
+            feature_state,
+            composer,
+            open_tabs,
+            tasks,
+            workspaces,
+        }
+    }
+
+    fn active_feature_prompt_summary(&self, cx: &App) -> String {
+        let ctx = self.context_snapshot_dto(cx);
+        match &ctx.feature_state {
+            ActiveFeatureStateDto::DirView(dv) => {
+                let mut lines = vec![format!(
+                    "Active feature: dir_view ({} · mode={} · cirru={} · matched={}/{})",
+                    dv.ref_id, dv.mode, dv.cirru_mode, dv.matched_count, dv.total_files
+                )];
+                if !dv.query.is_empty() {
+                    lines.push(format!("  Current query: {}", dv.query));
+                }
+                if let Some(err) = &dv.query_error {
+                    lines.push(format!("  Query error: {err}"));
+                }
+                if let Some(sel) = &dv.selected_path {
+                    let sref = dv.selected_ref.as_deref().unwrap_or("selected");
+                    lines.push(format!("  Selected item ({sref}): {sel}"));
+                }
+                if !dv.entries.is_empty() {
+                    lines.push("  Visible entries:".to_string());
+                    for e in dv.entries.iter().take(15) {
+                        lines.push(format!(
+                            "    - {} [{}] {}",
+                            e.ref_id, e.type_label, e.rel_path
+                        ));
+                    }
+                }
+                lines.join("\n")
+            }
+            ActiveFeatureStateDto::BinaryView {
+                tab_ref,
+                binary_kind,
+                sub_tab,
+                magic_summary,
+                hex_offset_ref,
+                duration,
+                dimensions,
+                ..
+            } => {
+                let mut extras = Vec::new();
+                if let Some(d) = duration {
+                    extras.push(format!("duration={d}"));
+                }
+                if let Some(dim) = dimensions {
+                    extras.push(format!("size={dim}"));
+                }
+                let extra_str = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", extras.join(" · "))
+                };
+                format!(
+                    "Active feature: binary_view ({tab_ref} · kind={binary_kind} · tab={sub_tab} · {magic_summary} · {hex_offset_ref}{extra_str})"
+                )
+            }
+            ActiveFeatureStateDto::CirruView {
+                tab_ref,
+                is_snapshot,
+                package,
+                open_panels,
+                selected_ref,
+                selected_expr,
+                ..
+            } => {
+                let mut lines = vec![format!(
+                    "Active feature: {} ({tab_ref} · pkg={:?})",
+                    if *is_snapshot { "calcit_viewer" } else { "cirru_preview" },
+                    package
+                )];
+                if !open_panels.is_empty() {
+                    lines.push(format!("  Open panels: {}", open_panels.join(", ")));
+                }
+                if let Some(sr) = selected_ref {
+                    lines.push(format!(
+                        "  Selected node ({sr}): {}",
+                        selected_expr.as_deref().unwrap_or("")
+                    ));
+                }
+                lines.join("\n")
+            }
+            ActiveFeatureStateDto::EnvPreview {
+                tab_ref,
+                mask_mode,
+                entry_count,
+                sensitive_count,
+                keys,
+                ..
+            } => {
+                let key_names: Vec<&str> = keys.iter().take(20).map(|k| k.key.as_str()).collect();
+                format!(
+                    "Active feature: env_preview ({tab_ref} · mask={mask_mode} · {entry_count} keys, {sensitive_count} sensitive; values hidden)\n  Keys: {}",
+                    key_names.join(", ")
+                )
+            }
+            ActiveFeatureStateDto::MarkdownPreview {
+                tab_ref,
+                outline_open,
+                lines,
+                ..
+            } => {
+                format!(
+                    "Active feature: markdown_preview ({tab_ref} · outline={outline_open} · {lines} lines)"
+                )
+            }
+            ActiveFeatureStateDto::TextEditor {
+                coord_ref,
+                temporary,
+                linked_task_ref,
+                ..
+            } => {
+                let temp_part = if *temporary {
+                    " · temp plain-text buffer (unsaved)"
+                } else {
+                    ""
+                };
+                let task_part = linked_task_ref
+                    .as_deref()
+                    .map(|t| format!(" · linked {t}"))
+                    .unwrap_or_default();
+                format!("Active feature: text_editor ({coord_ref}{temp_part}{task_part})")
+            }
+            ActiveFeatureStateDto::None => "Active feature: none".to_string(),
         }
     }
 
@@ -650,6 +1220,7 @@ impl Workspace {
         logger::info("ipc", format!("RPC request: {:?}", std::mem::discriminant(&request)));
         let response = match request {
             IpcRequest::Open { .. } => IpcResponse::err("Unexpected Open in RPC handler"),
+            IpcRequest::ContextSnapshot => IpcResponse::ok_context(self.context_snapshot_dto(cx)),
             IpcRequest::WorkspaceInfo => IpcResponse::ok_workspace(self.workspace_info_dto(cx)),
             IpcRequest::ListBuffers => {
                 let list = (0..self.tabs.len())
@@ -668,27 +1239,43 @@ impl Workspace {
                 selection_only,
             } => match self.resolve_tab_index(id) {
                 Some(idx) => {
-                    let meta = self.tab_meta(idx, cx);
-                    if selection_only {
-                        IpcResponse::ok_text(meta.selection.text.clone(), meta)
+                    if self.tabs[idx].is_dir() {
+                        IpcResponse::err("Buffer is a directory view, not a text file")
+                    } else if self.tabs[idx].is_binary() {
+                        IpcResponse::err(
+                            "[BINARY FILE — preview only; cannot read as UTF-8 text]",
+                        )
+                    } else if self.tabs[idx].is_protected_env() {
+                        IpcResponse::err(ENV_PROTECTED_MARKER)
                     } else {
-                        let full = self.tabs[idx].editor.read(cx).value().to_string();
-                        if let (Some(s), Some(e)) = (start_line, end_line) {
-                            match line_range_to_byte_range(&full, s, e) {
-                                Some(range) => IpcResponse::ok_text(full[range].to_string(), meta),
-                                None => IpcResponse::err(format!(
-                                    "Invalid line range {s}:{e} (buffer has {} lines)",
-                                    meta.lines
-                                )),
-                            }
+                        let meta = self.tab_meta(idx, cx);
+                        if selection_only {
+                            IpcResponse::ok_text(meta.selection.text.clone(), meta)
                         } else {
-                            IpcResponse::ok_text(full, meta)
+                            let full = self.tabs[idx].editor.read(cx).value().to_string();
+                            if let (Some(s), Some(e)) = (start_line, end_line) {
+                                match line_range_to_byte_range(&full, s, e) {
+                                    Some(range) => IpcResponse::ok_text(full[range].to_string(), meta),
+                                    None => IpcResponse::err(format!(
+                                        "Invalid line range {s}:{e} (buffer has {} lines)",
+                                        meta.lines
+                                    )),
+                                }
+                            } else {
+                                IpcResponse::ok_text(full, meta)
+                            }
                         }
                     }
                 }
                 None => IpcResponse::err(format!("Buffer {:?} not found", id)),
             },
             IpcRequest::WriteBuffer { id, text } => match self.resolve_tab_index(id) {
+                Some(idx) if self.tabs[idx].is_dir() => {
+                    IpcResponse::err("Buffer is a directory view, not a text file")
+                }
+                Some(idx) if self.tabs[idx].is_binary() => {
+                    IpcResponse::err("Buffer is a read-only binary file")
+                }
                 Some(idx) => {
                     let editor = self.tabs[idx].editor.clone();
                     editor.update(cx, |state, cx| {
@@ -701,6 +1288,12 @@ impl Workspace {
                 None => IpcResponse::err(format!("Buffer {:?} not found", id)),
             },
             IpcRequest::ReplaceBuffer { id, target, text } => match self.resolve_tab_index(id) {
+                Some(idx) if self.tabs[idx].is_dir() => {
+                    IpcResponse::err("Buffer is a directory view, not a text file")
+                }
+                Some(idx) if self.tabs[idx].is_binary() => {
+                    IpcResponse::err("Buffer is a read-only binary file")
+                }
                 Some(idx) => {
                     let editor = self.tabs[idx].editor.clone();
                     let full = editor.read(cx).value().to_string();
@@ -736,6 +1329,12 @@ impl Workspace {
                 None => IpcResponse::err(format!("Buffer {:?} not found", id)),
             },
             IpcRequest::InsertBuffer { id, position, text } => match self.resolve_tab_index(id) {
+                Some(idx) if self.tabs[idx].is_dir() => {
+                    IpcResponse::err("Buffer is a directory view, not a text file")
+                }
+                Some(idx) if self.tabs[idx].is_binary() => {
+                    IpcResponse::err("Buffer is a read-only binary file")
+                }
                 Some(idx) => {
                     let editor = self.tabs[idx].editor.clone();
                     let full = editor.read(cx).value().to_string();
@@ -766,6 +1365,12 @@ impl Workspace {
                 None => IpcResponse::err(format!("Buffer {:?} not found", id)),
             },
             IpcRequest::SaveBuffer { id } => match self.resolve_tab_index(id) {
+                Some(idx) if self.tabs[idx].is_dir() => {
+                    IpcResponse::err("Buffer is a directory view, not a text file")
+                }
+                Some(idx) if self.tabs[idx].is_binary() => {
+                    IpcResponse::err("Buffer is a read-only binary file")
+                }
                 Some(idx) => {
                     let tab = &mut self.tabs[idx];
                     if let Some(path) = tab.path.clone() {
@@ -807,7 +1412,7 @@ impl Workspace {
             IpcRequest::ChatSend { prompt, model } => {
                 if let Some(cmd) = strip_run_prefix(&prompt) {
                     self.ai_chat_open = true;
-                    self.start_run_task(cmd.to_string(), cx);
+                    self.start_run_task_with_opts(cmd.to_string(), None, false, window, cx);
                     IpcResponse::ok_chat(self.chat_status_dto())
                 } else if prompt.trim().is_empty() {
                     IpcResponse::err("Prompt cannot be empty")
@@ -831,6 +1436,207 @@ impl Workspace {
                 self.clear_tasks(cx);
                 IpcResponse::ok_chat(self.chat_status_dto())
             }
+            IpcRequest::DirViewControl {
+                path,
+                mode,
+                query,
+                dotfiles,
+                clear,
+            } => {
+                let target = path
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.effective_active_dir(cx));
+                let canonical = std::fs::canonicalize(&target).unwrap_or(target);
+                if !canonical.is_dir() {
+                    IpcResponse::err(format!("Not a directory: {}", canonical.display()))
+                } else {
+                    self.open_dir_view(canonical, window, cx);
+                    let tab_id = self.tabs[self.active_tab].id;
+                    if let Some(dv) = self.tabs[self.active_tab].dir_viewer.clone() {
+                        let mut err_msg: Option<String> = None;
+                        dv.update(cx, |view, cx| {
+                            if clear {
+                                view.clear_all_filters(window, cx);
+                            }
+                            if let Some(show) = dotfiles {
+                                view.set_dotfiles(show, cx);
+                            }
+                            if let Some(m) = mode.as_deref() {
+                                match m.to_ascii_lowercase().as_str() {
+                                    "recent" => view.set_mode(DirViewMode::Recent, cx),
+                                    "columns" | "column" | "cols" => {
+                                        view.set_mode(DirViewMode::Columns, cx)
+                                    }
+                                    "tree" => view.set_mode(DirViewMode::Tree, cx),
+                                    other => {
+                                        err_msg = Some(format!(
+                                            "Unknown directory view mode '{other}' (expected recent, columns, or tree)"
+                                        ));
+                                    }
+                                }
+                            }
+                            if err_msg.is_none()
+                                && let Some(q) = query
+                                && let Err(e) = view.apply_cirru_query_str(q, window, cx)
+                            {
+                                err_msg = Some(e);
+                            }
+                        });
+                        if let Some(e) = err_msg {
+                            IpcResponse::err(e)
+                        } else {
+                            let dto = dv.read(cx).status_dto(tab_id, SystemTime::now());
+                            IpcResponse::ok_dir_view(dto)
+                        }
+                    } else {
+                        IpcResponse::err("Failed to open directory view")
+                    }
+                }
+            }
+            IpcRequest::DirViewStatus => {
+                let target_idx = if self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|t| t.is_dir())
+                {
+                    Some(self.active_tab)
+                } else {
+                    self.tabs.iter().rposition(|t| t.is_dir())
+                };
+                match target_idx {
+                    Some(idx) => {
+                        let tab_id = self.tabs[idx].id;
+                        if let Some(dv) = &self.tabs[idx].dir_viewer {
+                            IpcResponse::ok_dir_view(
+                                dv.read(cx).status_dto(tab_id, SystemTime::now()),
+                            )
+                        } else {
+                            IpcResponse::err("No directory view found")
+                        }
+                    }
+                    None => IpcResponse::err(
+                        "No open Directory View in active workspace (run `sapium dir view` to open one)",
+                    ),
+                }
+            }
+            IpcRequest::DirViewOpen { target } => {
+                let target_idx = if self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|t| t.is_dir())
+                {
+                    Some(self.active_tab)
+                } else {
+                    self.tabs.iter().rposition(|t| t.is_dir())
+                };
+                match target_idx.and_then(|idx| self.tabs[idx].dir_viewer.clone()) {
+                    Some(dv) => {
+                        let resolved = dv.read(cx).resolve_open_target(&target, SystemTime::now());
+                        match resolved {
+                            Ok((path, is_dir)) => {
+                                if is_dir {
+                                    self.open_dir_view(path, window, cx);
+                                } else {
+                                    self.open_path(path, None, window, cx);
+                                }
+                                IpcResponse::ok_context(self.context_snapshot_dto(cx))
+                            }
+                            Err(msg) => IpcResponse::err(msg),
+                        }
+                    }
+                    None => IpcResponse::err(
+                        "No open Directory View in active workspace (run `sapium dir view` first)",
+                    ),
+                }
+            }
+            IpcRequest::TaskList => {
+                let list: Vec<TaskInfoDto> = self.tasks.iter().map(|t| t.to_dto()).collect();
+                IpcResponse::ok_tasks(list)
+            }
+            IpcRequest::TaskRun {
+                command,
+                cwd,
+                open_buffer,
+            } => {
+                if command.trim().is_empty() {
+                    IpcResponse::err("Command cannot be empty")
+                } else {
+                    let custom_cwd = cwd.map(PathBuf::from);
+                    if let Some(ref dir) = custom_cwd
+                        && !dir.is_dir()
+                    {
+                        IpcResponse::err(format!("Working directory does not exist: {}", dir.display()))
+                    } else {
+                        self.ai_chat_open = true;
+                        match self.start_run_task_with_opts(
+                            command,
+                            custom_cwd,
+                            open_buffer,
+                            window,
+                            cx,
+                        ) {
+                            Some(tid) => match self.tasks.iter().find(|t| t.id == tid) {
+                                Some(t) => IpcResponse::ok_task(t.to_dto()),
+                                None => IpcResponse::err("Task disappeared after start"),
+                            },
+                            None => IpcResponse::err("Command cannot be empty"),
+                        }
+                    }
+                }
+            }
+            IpcRequest::TaskLogs { id, tail } => match self.tasks.iter().find(|t| t.id == id) {
+                Some(task) => {
+                    let text = if let Some(n) = tail {
+                        let lines: Vec<&str> = task.output.lines().collect();
+                        let start = lines.len().saturating_sub(n);
+                        let mut out = lines[start..].join("\n");
+                        if !out.is_empty() && task.output.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out
+                    } else {
+                        task.output.clone()
+                    };
+                    IpcResponse::ok_task_logs(text, task.to_dto())
+                }
+                None => IpcResponse::err(format!("Task #{id} not found")),
+            },
+            IpcRequest::TaskStop { id } => {
+                if self.tasks.iter().any(|t| t.id == id) {
+                    self.stop_task(id, window, cx);
+                    match self.tasks.iter().find(|t| t.id == id) {
+                        Some(t) => IpcResponse::ok_task(t.to_dto()),
+                        None => IpcResponse::err(format!("Task #{id} not found")),
+                    }
+                } else {
+                    IpcResponse::err(format!("Task #{id} not found"))
+                }
+            }
+            IpcRequest::TaskRestart { id, open_buffer } => {
+                match self.restart_task(id, open_buffer, window, cx) {
+                    Ok(dto) => IpcResponse::ok_task(dto),
+                    Err(msg) => IpcResponse::err(msg),
+                }
+            }
+            IpcRequest::TaskOpenBuffer { id } => {
+                if self.tasks.iter().any(|t| t.id == id) {
+                    self.open_task_as_buffer(id, window, cx);
+                    match self.tasks.iter().find(|t| t.id == id) {
+                        Some(t) => IpcResponse::ok_task(t.to_dto()),
+                        None => IpcResponse::err(format!("Task #{id} not found")),
+                    }
+                } else {
+                    IpcResponse::err(format!("Task #{id} not found"))
+                }
+            }
+            IpcRequest::TaskRemove { id } => {
+                if self.tasks.iter().any(|t| t.id == id) {
+                    self.remove_task(id, cx);
+                    IpcResponse::ok_message(format!("Removed task #{id}"))
+                } else {
+                    IpcResponse::err(format!("Task #{id} not found"))
+                }
+            }
         };
         responder.send(response);
     }
@@ -840,7 +1646,12 @@ impl Workspace {
         initial_text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<EditorState>, Entity<CalcitViewerView>, Subscription) {
+    ) -> (
+        Entity<EditorState>,
+        Entity<CalcitViewerView>,
+        Entity<EnvPreviewView>,
+        Subscription,
+    ) {
         let soft_wrap = self.soft_wrap;
         let text = initial_text.to_string();
         let editor = cx.new(|cx| {
@@ -850,7 +1661,9 @@ impl Workspace {
                 .soft_wrap(soft_wrap)
         });
         let calcit_viewer = cx.new(|_| CalcitViewerView::new(&text));
+        let env_viewer = cx.new(|_| EnvPreviewView::new(&text));
         let viewer_clone = calcit_viewer.clone();
+        let env_clone = env_viewer.clone();
         let subscription =
             cx.subscribe_in(&editor, window, move |this, ed, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -859,11 +1672,57 @@ impl Workspace {
                         v.sync_source(val.as_ref());
                         cx.notify();
                     });
+                    env_clone.update(cx, |v, cx| {
+                        v.sync_source(val.as_ref());
+                        cx.notify();
+                    });
                     this.status_message = None;
                     cx.notify();
                 }
             });
-        (editor, calcit_viewer, subscription)
+        (editor, calcit_viewer, env_viewer, subscription)
+    }
+
+    fn open_or_focus_scratch_buffer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(idx) = self.tabs.iter().position(|t| t.is_scratch) {
+            self.active_tab = idx;
+            self.layout = LayoutMode::Buffer;
+            self.focus_active_editor(window, cx);
+            self.set_status(
+                "Focused temporary buffer (save with ⌘S to create another)",
+                cx,
+            );
+            return self.tabs[idx].id;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let (editor, calcit_viewer, env_viewer, subscription) =
+            self.create_editor("", window, cx);
+        self.tabs.push(TabDoc {
+            id,
+            path: None,
+            title: "untitled".into(),
+            is_scratch: true,
+            editor,
+            calcit_viewer,
+            env_viewer,
+            dir_viewer: None,
+            binary_viewer: None,
+            saved_content: String::new(),
+            disk_mtime: None,
+            disk_len: 0,
+            wait_handles: Vec::new(),
+            _subscription: subscription,
+            _dir_subscription: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.layout = LayoutMode::Buffer;
+        self.focus_active_editor(window, cx);
+        id
     }
 
     fn open_untitled_with_content(
@@ -875,22 +1734,162 @@ impl Workspace {
     ) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let (editor, calcit_viewer, subscription) = self.create_editor(content, window, cx);
+        let (editor, calcit_viewer, env_viewer, subscription) =
+            self.create_editor(content, window, cx);
         self.tabs.push(TabDoc {
             id,
             path: None,
             title: title.to_string().into(),
+            is_scratch: false,
             editor,
             calcit_viewer,
+            env_viewer,
+            dir_viewer: None,
+            binary_viewer: None,
             saved_content: content.to_string(),
             disk_mtime: None,
             disk_len: 0,
             wait_handles: Vec::new(),
             _subscription: subscription,
+            _dir_subscription: None,
         });
         self.active_tab = self.tabs.len() - 1;
         self.focus_active_editor(window, cx);
         id
+    }
+
+    fn open_dir_view(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.is_dir() && t.path.as_ref() == Some(&canonical))
+        {
+            self.active_tab = idx;
+            if let Some(dv) = self.tabs[idx].dir_viewer.clone() {
+                dv.update(cx, |view, cx| view.refresh(cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let (editor, calcit_viewer, env_viewer, subscription) = self.create_editor("", window, cx);
+        let dir_viewer = cx.new(|cx| DirectoryView::new(canonical.clone(), window, cx));
+        let dir_sub = cx.subscribe_in(
+            &dir_viewer,
+            window,
+            |this, _, event: &DirViewEvent, window, cx| match event {
+                DirViewEvent::OpenFile(path) => {
+                    this.open_path(path.clone(), None, window, cx);
+                }
+                DirViewEvent::OpenDirAsTab(dir) => {
+                    this.open_dir_view(dir.clone(), window, cx);
+                }
+                DirViewEvent::AddAsWorkspace(dir) => {
+                    this.add_folder_as_workspace(dir.clone(), window, cx);
+                }
+                DirViewEvent::Renamed { from, to } => {
+                    for tab in &mut this.tabs {
+                        if tab.path.as_ref() == Some(from) {
+                            tab.path = Some(to.clone());
+                            let new_title = if tab.is_dir() {
+                                format!("{}/", dir_basename(to))
+                            } else {
+                                to.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("untitled")
+                                    .to_string()
+                            };
+                            tab.title = new_title.into();
+                        }
+                    }
+                    this.dir_tree = scan_dir_tree(&this.working_dir, 24, 10);
+                    cx.notify();
+                }
+                DirViewEvent::Trashed(trashed_path) => {
+                    logger::info(
+                        "dir_view",
+                        format!("Moved to Trash: {}", trashed_path.display()),
+                    );
+                    this.dir_tree = scan_dir_tree(&this.working_dir, 24, 10);
+                    cx.notify();
+                }
+                DirViewEvent::TreeMutated => {
+                    this.dir_tree = scan_dir_tree(&this.working_dir, 24, 10);
+                    cx.notify();
+                }
+                DirViewEvent::Status(msg) => {
+                    this.set_status(msg.clone(), cx);
+                }
+            },
+        );
+        let title = format!("{}/", dir_basename(&canonical));
+        self.tabs.push(TabDoc {
+            id,
+            path: Some(canonical),
+            title: title.into(),
+            is_scratch: false,
+            editor,
+            calcit_viewer,
+            env_viewer,
+            dir_viewer: Some(dir_viewer),
+            binary_viewer: None,
+            saved_content: String::new(),
+            disk_mtime: None,
+            disk_len: 0,
+            wait_handles: Vec::new(),
+            _subscription: subscription,
+            _dir_subscription: Some(dir_sub),
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.layout = LayoutMode::Buffer;
+        cx.notify();
+    }
+
+    fn open_binary_view(
+        &mut self,
+        canonical: PathBuf,
+        kind: BinaryKind,
+        wait_handle: Option<WaitHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("binary")
+            .to_string();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let (editor, calcit_viewer, env_viewer, subscription) = self.create_editor("", window, cx);
+        let binary_viewer = cx.new(|cx| BinaryPreviewView::new(canonical.clone(), kind, window, cx));
+        let (disk_mtime, disk_len) = file_disk_stamp(&canonical);
+        let mut wait_handles = Vec::new();
+        if let Some(handle) = wait_handle {
+            wait_handles.push(handle);
+        }
+        self.tabs.push(TabDoc {
+            id,
+            path: Some(canonical),
+            title: title.into(),
+            is_scratch: false,
+            editor,
+            calcit_viewer,
+            env_viewer,
+            dir_viewer: None,
+            binary_viewer: Some(binary_viewer),
+            saved_content: String::new(),
+            disk_mtime,
+            disk_len,
+            wait_handles,
+            _subscription: subscription,
+            _dir_subscription: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.layout = LayoutMode::Buffer;
+        cx.notify();
     }
 
     fn open_path(
@@ -901,6 +1900,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if canonical.is_dir() && !self.wait_mode {
+            self.open_dir_view(canonical, window, cx);
+            return;
+        }
 
         if let Some(idx) = self
             .tabs
@@ -916,6 +1919,11 @@ impl Workspace {
             return;
         }
 
+        if let Some(bin_kind) = probe_binary_file(&canonical) {
+            self.open_binary_view(canonical, bin_kind, wait_handle, window, cx);
+            return;
+        }
+
         let content = std::fs::read_to_string(&canonical).unwrap_or_default();
         let title = canonical
             .file_name()
@@ -925,8 +1933,10 @@ impl Workspace {
 
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let (editor, calcit_viewer, subscription) = self.create_editor(&content, window, cx);
+        let (editor, calcit_viewer, env_viewer, subscription) =
+            self.create_editor(&content, window, cx);
         let is_snapshot = is_cirru_path(Some(&canonical)) && calcit_viewer.read(cx).is_snapshot();
+        let is_env = is_env_file(Some(&canonical), &title);
         let mut wait_handles = Vec::new();
         if let Some(handle) = wait_handle {
             wait_handles.push(handle);
@@ -938,16 +1948,21 @@ impl Workspace {
             id,
             path: Some(canonical),
             title: title.into(),
+            is_scratch: false,
             editor,
             calcit_viewer,
+            env_viewer,
+            dir_viewer: None,
+            binary_viewer: None,
             saved_content: content,
             disk_mtime,
             disk_len,
             wait_handles,
             _subscription: subscription,
+            _dir_subscription: None,
         });
         self.active_tab = self.tabs.len() - 1;
-        if is_snapshot && !self.wait_mode {
+        if (is_snapshot || is_env) && !self.wait_mode {
             self.layout = LayoutMode::Preview;
         } else {
             if self
@@ -968,6 +1983,9 @@ impl Workspace {
         let mut changed = false;
 
         for tab in &mut self.tabs {
+            if tab.is_dir() {
+                continue;
+            }
             let Some(path) = tab.path.clone() else {
                 continue;
             };
@@ -977,6 +1995,12 @@ impl Workspace {
             }
             tab.disk_mtime = mtime;
             tab.disk_len = len;
+
+            if let Some(bv) = &tab.binary_viewer {
+                bv.update(cx, |v, cx| v.reload(cx));
+                changed = true;
+                continue;
+            }
 
             let Ok(disk_text) = std::fs::read_to_string(&path) else {
                 continue;
@@ -1004,6 +2028,10 @@ impl Workspace {
                     ed.set_value(disk_text.clone(), window, cx);
                 });
                 tab.calcit_viewer.update(cx, |v, cx| {
+                    v.sync_source(&disk_text);
+                    cx.notify();
+                });
+                tab.env_viewer.update(cx, |v, cx| {
                     v.sync_source(&disk_text);
                     cx.notify();
                 });
@@ -1083,7 +2111,7 @@ impl Workspace {
 
     fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
-        self.open_untitled_with_content("untitled.md", "", window, cx);
+        self.open_or_focus_scratch_buffer(window, cx);
         cx.notify();
     }
 
@@ -1117,6 +2145,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
+        if tab.is_dir() || tab.is_binary() {
+            return;
+        }
         let content = tab.editor.read(cx).value().to_string();
 
         if let Some(path) = tab.path.clone() {
@@ -1133,8 +2164,12 @@ impl Workspace {
                 }
             }
         } else {
-            let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let default_name = tab.title.to_string();
+            let dir = self.working_dir.clone();
+            let default_name = if tab.is_scratch {
+                "untitled.txt".to_string()
+            } else {
+                tab.title.to_string()
+            };
             let receiver = cx.prompt_for_new_path(&dir, Some(&default_name));
             let tab_id = tab.id;
             let weak = cx.entity().downgrade();
@@ -1151,10 +2186,11 @@ impl Workspace {
                                             let (mtime, len) = file_disk_stamp(&path);
                                             tab.disk_mtime = mtime;
                                             tab.disk_len = len;
+                                            tab.is_scratch = false;
                                             tab.title = path
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
-                                                .unwrap_or("untitled.md")
+                                                .unwrap_or("untitled")
                                                 .to_string()
                                                 .into();
                                             tab.path = Some(path.clone());
@@ -1178,6 +2214,10 @@ impl Workspace {
         if idx >= self.tabs.len() {
             return;
         }
+        // Keep the workspace's single temporary scratch buffer resident (not closable in normal mode).
+        if !self.wait_mode && self.tabs[idx].is_scratch {
+            return;
+        }
         // Dropping TabDoc drops any `--wait` WaitHandles, unblocking waiting CLI processes.
         self.tabs.remove(idx);
 
@@ -1186,7 +2226,7 @@ impl Workspace {
                 window.remove_window();
                 return;
             }
-            self.open_untitled_with_content("untitled.md", "", window, cx);
+            self.open_or_focus_scratch_buffer(window, cx);
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
             self.focus_active_editor(window, cx);
@@ -1233,6 +2273,9 @@ impl Workspace {
             self.ai_effort_picker_open = false;
             dismissed = true;
         }
+        if self.pending_task_confirm.take().is_some() {
+            dismissed = true;
+        }
         if dismissed {
             self.focus_active_editor(window, cx);
             cx.notify();
@@ -1272,6 +2315,46 @@ impl Workspace {
         cx.notify();
     }
 
+    fn space_root_dir(&self, idx: usize) -> &Path {
+        if idx == self.active_space {
+            &self.working_dir
+        } else {
+            &self.spaces[idx].root_dir
+        }
+    }
+
+    fn enforce_single_unpinned_space(&mut self, keep_idx: Option<usize>) {
+        let pinned_flags: Vec<bool> = (0..self.spaces.len())
+            .map(|i| self.bookmarks.is_pinned(self.space_root_dir(i)))
+            .collect();
+        let to_evict = select_unpinned_indices_to_evict(&pinned_flags, self.active_space, keep_idx);
+        for idx in to_evict {
+            if idx < self.spaces.len() && idx != self.active_space {
+                for t in &mut self.spaces[idx].tasks {
+                    t.cancel();
+                }
+                self.spaces.remove(idx);
+                if idx < self.active_space {
+                    self.active_space -= 1;
+                }
+            }
+        }
+        // Always keep the single temporary (unpinned) workspace at the rightmost slot.
+        if let Some(cur) = self.spaces.get_mut(self.active_space) {
+            cur.root_dir = self.working_dir.clone();
+        }
+        let updated_flags: Vec<bool> = (0..self.spaces.len())
+            .map(|i| self.bookmarks.is_pinned(self.space_root_dir(i)))
+            .collect();
+        if let Some((u_idx, new_active)) =
+            compute_rightmost_unpinned_move(&updated_flags, self.active_space)
+        {
+            let slot = self.spaces.remove(u_idx);
+            self.spaces.push(slot);
+            self.active_space = new_active;
+        }
+    }
+
     fn switch_working_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
         let old_dir = self.working_dir.clone();
@@ -1286,9 +2369,27 @@ impl Workspace {
                 self.bookmarks.toggle_pin(&canonical);
             }
         }
+        // Deduplicate if another inactive space had the same root_dir.
+        let mut dup_indices: Vec<usize> = self
+            .spaces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (i != self.active_space && s.root_dir == canonical).then_some(i))
+            .collect();
+        dup_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in dup_indices {
+            for t in &mut self.spaces[idx].tasks {
+                t.cancel();
+            }
+            self.spaces.remove(idx);
+            if idx < self.active_space {
+                self.active_space -= 1;
+            }
+        }
+        self.enforce_single_unpinned_space(Some(self.active_space));
         self.bookmarks.record_visit(&canonical);
         self.dir_tree = scan_dir_tree(&canonical, 24, 10);
-        self.collapsed_dirs.clear();
+        self.expanded_dirs.clear();
         self.quick_files = scan_directory_files(&canonical, 2000);
         self.quick_dir_pool = collect_directory_candidates(&canonical, &self.bookmarks, 400);
         self.quick_dir_matches = self.quick_dir_pool.clone();
@@ -1306,7 +2407,7 @@ impl Workspace {
             cur.active_tab = self.active_tab;
             cur.layout = self.layout;
             cur.dir_tree = std::mem::take(&mut self.dir_tree);
-            cur.collapsed_dirs = std::mem::take(&mut self.collapsed_dirs);
+            cur.expanded_dirs = std::mem::take(&mut self.expanded_dirs);
             cur.tasks = std::mem::take(&mut self.tasks);
             cur.ai_conversation_id = self.ai_conversation_id.take();
         }
@@ -1320,15 +2421,44 @@ impl Workspace {
         self.active_tab = target.active_tab;
         self.layout = target.layout;
         self.dir_tree = std::mem::take(&mut target.dir_tree);
-        self.collapsed_dirs = std::mem::take(&mut target.collapsed_dirs);
+        self.expanded_dirs = std::mem::take(&mut target.expanded_dirs);
         self.tasks = std::mem::take(&mut target.tasks);
         self.ai_conversation_id = target.ai_conversation_id.take();
 
         if self.dir_tree.nodes.is_empty() {
             self.dir_tree = scan_dir_tree(&next_root, 24, 10);
         }
-        if self.tabs.is_empty() {
-            self.open_untitled_with_content("untitled.md", "", window, cx);
+        if !self.tabs.iter().any(|t| t.is_scratch) {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let (editor, calcit_viewer, env_viewer, subscription) =
+                self.create_editor("", window, cx);
+            self.tabs.insert(
+                0,
+                TabDoc {
+                    id,
+                    path: None,
+                    title: "untitled".into(),
+                    is_scratch: true,
+                    editor,
+                    calcit_viewer,
+                    env_viewer,
+                    dir_viewer: None,
+                    binary_viewer: None,
+                    saved_content: String::new(),
+                    disk_mtime: None,
+                    disk_len: 0,
+                    wait_handles: Vec::new(),
+                    _subscription: subscription,
+                    _dir_subscription: None,
+                },
+            );
+            if self.tabs.len() > 1 {
+                self.active_tab += 1;
+            }
+        }
+        if self.tabs.len() == 1 && self.tabs[0].is_scratch {
+            self.open_dir_view(next_root.clone(), window, cx);
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -1342,14 +2472,112 @@ impl Workspace {
         self.set_status(format!("Workspace: {}", short_dir_label(&next_root)), cx);
     }
 
-    fn add_new_bookmark_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_folder_as_workspace(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if !canonical.is_dir() {
+            return;
+        }
+        if !self.bookmarks.is_pinned(&canonical) {
+            self.bookmarks.toggle_pin(&canonical);
+        }
+        if let Some(existing) = self.spaces.iter().position(|s| s.root_dir == canonical) {
+            self.switch_to_space(existing, window, cx);
+        } else {
+            self.spaces.push(WorkspaceSpace::new_empty(canonical));
+            let new_idx = self.spaces.len() - 1;
+            self.switch_to_space(new_idx, window, cx);
+        }
+        self.enforce_single_unpinned_space(None);
+        cx.notify();
+    }
+
+    fn open_or_replace_temp_space(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if !canonical.is_dir() {
+            return;
+        }
+        if let Some(existing) = (0..self.spaces.len()).find(|&i| self.space_root_dir(i) == canonical)
+        {
+            self.switch_to_space(existing, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.bookmarks.is_pinned(&canonical) {
+            self.add_folder_as_workspace(canonical, window, cx);
+            return;
+        }
+
+        let existing_temp = (0..self.spaces.len())
+            .find(|&i| !self.bookmarks.is_pinned(self.space_root_dir(i)));
+        if let Some(temp_idx) = existing_temp {
+            if self.active_space != temp_idx {
+                self.switch_to_space(temp_idx, window, cx);
+            }
+            for t in &mut self.tasks {
+                t.cancel();
+            }
+            self.tasks.clear();
+            self.ai_conversation_id = None;
+            self.tabs.retain(|t| t.is_scratch);
+            self.active_tab = 0;
+
+            self.working_dir = canonical.clone();
+            if let Some(space) = self.spaces.get_mut(self.active_space) {
+                space.root_dir = canonical.clone();
+            }
+            self.bookmarks.record_visit(&canonical);
+            self.dir_tree = scan_dir_tree(&canonical, 24, 10);
+            self.expanded_dirs.clear();
+            self.quick_files = scan_directory_files(&canonical, 2000);
+            self.quick_dir_pool = collect_directory_candidates(&canonical, &self.bookmarks, 400);
+            self.quick_dir_matches = self.quick_dir_pool.clone();
+            self.open_dir_view(canonical.clone(), window, cx);
+            self.enforce_single_unpinned_space(Some(self.active_space));
+            self.set_status(
+                format!("Swapped temporary workspace to {}", short_dir_label(&canonical)),
+                cx,
+            );
+        } else {
+            self.spaces.push(WorkspaceSpace::new_empty(canonical.clone()));
+            let new_idx = self.spaces.len() - 1;
+            self.switch_to_space(new_idx, window, cx);
+            self.enforce_single_unpinned_space(Some(self.active_space));
+            self.set_status(
+                format!("Temporary workspace: {}", short_dir_label(&canonical)),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn prompt_temp_space_folder(
+        &mut self,
+        swapping: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette_open = false;
         self.quick_open_open = false;
+        let prompt = if swapping {
+            "Swap Temporary Workspace — Choose Folder"
+        } else {
+            "New Temporary Workspace — Choose Folder"
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("New Workspace — Choose Root Folder".into()),
+            prompt: Some(prompt.into()),
         });
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -1359,22 +2587,7 @@ impl Workspace {
                 let _ = cx.update(|window, cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
-                            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-                            if !this.bookmarks.is_pinned(&canonical) {
-                                this.bookmarks.toggle_pin(&canonical);
-                            }
-                            if let Some(existing) = this
-                                .spaces
-                                .iter()
-                                .position(|s| s.root_dir == canonical)
-                            {
-                                this.switch_to_space(existing, window, cx);
-                            } else {
-                                this.spaces.push(WorkspaceSpace::new_empty(canonical));
-                                let new_idx = this.spaces.len() - 1;
-                                this.switch_to_space(new_idx, window, cx);
-                            }
-                            cx.notify();
+                            this.open_or_replace_temp_space(dir, window, cx);
                         });
                     }
                 });
@@ -1383,18 +2596,36 @@ impl Workspace {
         .detach();
     }
 
-    fn unpin_space_at(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(dir) = self.spaces.get(idx).map(|s| s.root_dir.clone()) else {
+    fn pin_space_at(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.spaces.len() {
             return;
-        };
+        }
+        let dir = self.space_root_dir(idx).to_path_buf();
+        if !self.bookmarks.is_pinned(&dir) {
+            self.bookmarks.toggle_pin(&dir);
+        }
+        self.set_status(format!("Pinned {}", short_dir_label(&dir)), cx);
+        cx.notify();
+    }
+
+    fn unpin_space_at(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.spaces.len() {
+            return;
+        }
+        let dir = self.space_root_dir(idx).to_path_buf();
         self.bookmarks.remove_pin(&dir);
-        // Active bookmark stays open as an unpinned workspace; inactive unpinned bookmarks
-        // are removed from the top bar so they don't pile up.
         if idx != self.active_space && self.spaces.len() > 1 {
+            // Unpinning an inactive workspace removes it from the top bar immediately.
+            for t in &mut self.spaces[idx].tasks {
+                t.cancel();
+            }
             self.spaces.remove(idx);
             if idx < self.active_space {
                 self.active_space -= 1;
             }
+        } else {
+            // Active workspace becomes the single temporary workspace; evict any older temp one.
+            self.enforce_single_unpinned_space(Some(self.active_space));
         }
         self.set_status(format!("Unpinned {}", short_dir_label(&dir)), cx);
         cx.notify();
@@ -1406,6 +2637,17 @@ impl Workspace {
         cx.notify();
     }
 
+    fn on_open_workspace_dir_view(
+        &mut self,
+        _: &OpenWorkspaceDirView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        let dir = self.working_dir.clone();
+        self.open_dir_view(dir, window, cx);
+    }
+
     fn on_pin_current_folder(
         &mut self,
         _: &PinCurrentFolder,
@@ -1413,15 +2655,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.palette_open = false;
-        let dir = self.working_dir.clone();
-        let pinned = self.bookmarks.toggle_pin(&dir);
-        if pinned {
-            self.sidebar_open = true;
-            self.set_status(format!("Pinned {}", short_dir_label(&dir)), cx);
+        let active_idx = self.active_space;
+        if self.bookmarks.is_pinned(&self.working_dir) {
+            self.unpin_space_at(active_idx, cx);
         } else {
-            self.set_status(format!("Unpinned {}", short_dir_label(&dir)), cx);
+            self.sidebar_open = true;
+            self.pin_space_at(active_idx, cx);
         }
-        cx.notify();
     }
 
     fn on_toggle_quick_open(
@@ -1433,10 +2673,11 @@ impl Workspace {
         self.palette_open = false;
         self.quick_open_open = !self.quick_open_open;
         if self.quick_open_open {
+            let active_dir = self.effective_active_dir(cx);
             self.quick_open_query.clear();
-            self.quick_files = scan_directory_files(&self.working_dir, 2000);
+            self.quick_files = scan_directory_files(&active_dir, 2000);
             self.quick_dir_pool =
-                collect_directory_candidates(&self.working_dir, &self.bookmarks, 400);
+                collect_directory_candidates(&active_dir, &self.bookmarks, 400);
             self.quick_dir_matches = self.quick_dir_pool.clone();
             self.quick_open_state.update(cx, |state, cx| {
                 state.set_query("", window, cx);
@@ -1480,35 +2721,69 @@ impl Workspace {
         self.tasks.iter().any(|t| t.is_running())
     }
 
-    fn start_run_task(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
+    fn start_run_task_with_opts(
+        &mut self,
+        raw_cmd: String,
+        custom_cwd: Option<PathBuf>,
+        open_buf: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let tid = self.start_run_task_inner(raw_cmd, custom_cwd, window, cx)?;
+        if open_buf {
+            self.open_task_as_buffer(tid, window, cx);
+        }
+        Some(tid)
+    }
+
+    fn start_run_task_inner(
+        &mut self,
+        raw_cmd: String,
+        custom_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let cmd = raw_cmd.trim().to_string();
         if cmd.is_empty() {
-            return;
+            return None;
         }
 
         let id = self.next_task_id;
         self.next_task_id += 1;
+        let base_dir = self.effective_active_dir(cx);
 
-        // Handle `$ cd <dir>` natively so working_dir & Cmd+P stay synced.
-        if cmd == "cd" || cmd.starts_with("cd ") {
+        // Handle `cd <dir>` natively so active dir & Cmd+P stay synced.
+        if custom_cwd.is_none() && (cmd == "cd" || cmd.starts_with("cd ")) {
             let arg = cmd.strip_prefix("cd").unwrap_or("").trim();
             let target = if arg.is_empty() {
-                resolve_dir_target(&self.working_dir, "~")
+                resolve_dir_target(&base_dir, "~")
             } else {
-                resolve_dir_target(&self.working_dir, arg)
+                resolve_dir_target(&base_dir, arg)
             };
-            let (out, code) = match std::fs::canonicalize(&target) {
+            let on_dir_view = self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.is_dir());
+            let (out, code, result_cwd) = match std::fs::canonicalize(&target) {
                 Ok(canonical) if canonical.is_dir() => {
-                    self.switch_working_dir(canonical.clone(), cx);
-                    (format!("cwd -> {}\n", canonical.display()), 0)
+                    if on_dir_view {
+                        self.open_dir_view(canonical.clone(), window, cx);
+                    } else {
+                        self.switch_working_dir(canonical.clone(), cx);
+                    }
+                    (format!("cwd -> {}\n", canonical.display()), 0, canonical)
                 }
-                _ => (format!("cd: no such directory: {}\n", target.display()), 1),
+                _ => (
+                    format!("cd: no such directory: {}\n", target.display()),
+                    1,
+                    base_dir,
+                ),
             };
             self.tasks.push(InteractionTask {
                 id,
                 kind: TaskKind::Run,
                 title: cmd,
-                cwd: self.working_dir.clone(),
+                cwd: result_cwd,
                 model: None,
                 output: out,
                 live_status: None,
@@ -1517,11 +2792,14 @@ impl Workspace {
                 shell_runner: None,
                 output_tab_id: None,
             });
+            self.tasks_scroll_handle.scroll_to_bottom();
             cx.notify();
-            return;
+            return Some(id);
         }
 
-        let cwd = self.working_dir.clone();
+        let cwd = custom_cwd
+            .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
+            .unwrap_or(base_dir);
         let running = spawn_shell_command(cmd.clone(), cwd.clone());
         self.tasks.push(InteractionTask {
             id,
@@ -1536,7 +2814,9 @@ impl Workspace {
             shell_runner: Some(running),
             output_tab_id: None,
         });
+        self.tasks_scroll_handle.scroll_to_bottom();
         cx.notify();
+        Some(id)
     }
 
     fn workspace_info_dto(&self, cx: &App) -> WorkspaceInfoDto {
@@ -1561,9 +2841,11 @@ impl Workspace {
                     space.tabs.len()
                 };
                 WorkspaceSummaryDto {
+                    ref_id: format!("ws:{}", idx + 1),
                     name: dir_basename(dir),
                     root_dir: dir.display().to_string(),
                     active,
+                    pinned: self.bookmarks.is_pinned(dir),
                     open_buffers: count,
                 }
             })
@@ -1572,6 +2854,7 @@ impl Workspace {
         WorkspaceInfoDto {
             name: dir_basename(&self.working_dir),
             root_dir: self.working_dir.display().to_string(),
+            active_dir: self.effective_active_dir(cx).display().to_string(),
             active_buffer,
             open_buffers,
             workspaces,
@@ -1591,32 +2874,78 @@ impl Workspace {
             .map(|m| m.title.clone())
             .unwrap_or_else(|| "untitled.md".to_string());
         let active_file_path = active_meta.as_ref().and_then(|m| m.path.clone());
-        let selected_text = active_meta
-            .as_ref()
-            .filter(|m| m.selection.start_offset != m.selection.end_offset)
-            .map(|m| m.selection.text.clone());
+        let active_protected = active_meta.as_ref().is_some_and(|m| m.protected);
+        let selected_text = if active_protected {
+            None
+        } else {
+            active_meta
+                .as_ref()
+                .filter(|m| m.selection.start_offset != m.selection.end_offset)
+                .map(|m| m.selection.text.clone())
+        };
         let open_buffers: Vec<String> = (0..self.tabs.len())
             .map(|i| {
                 let m = self.tab_meta(i, cx);
                 let marker = if m.active { "*" } else { " " };
                 let dirty = if m.dirty { " [dirty]" } else { "" };
+                let extra = if self.tabs[i].is_binary() {
+                    " [binary]"
+                } else if self.tabs[i].is_scratch {
+                    " [temp plain-text]"
+                } else if m.protected {
+                    " [PROTECTED: .env — hidden]"
+                } else {
+                    ""
+                };
                 let loc = m.path.as_deref().unwrap_or(&m.title);
-                format!("{marker} buf:{} {} ({loc}){dirty}", m.id, m.title)
+                format!("{marker} buf:{} {} ({loc}){dirty}{extra}", m.id, m.title)
             })
             .collect();
-        let cwd = self.working_dir.clone();
+        let active_tasks: Vec<String> = self
+            .tasks
+            .iter()
+            .map(|t| {
+                let kind = match t.kind {
+                    TaskKind::Ai => "ai",
+                    TaskKind::Run => "cmd",
+                };
+                let status = match t.status {
+                    TaskStatus::Running => "running".to_string(),
+                    TaskStatus::Done(c) => format!("done({c})"),
+                    TaskStatus::Failed => "failed".to_string(),
+                };
+                let pid_part = t
+                    .pid()
+                    .map(|p| format!(" · pid {p}"))
+                    .unwrap_or_default();
+                let buf_part = t
+                    .output_tab_id
+                    .map(|b| format!(" · buf:{b}"))
+                    .unwrap_or_default();
+                format!(
+                    "- task:{} [{kind} · {status}{pid_part}{buf_part}] {}",
+                    t.id, t.title
+                )
+            })
+            .collect();
+        let cwd = self.effective_active_dir(cx);
         let exe_path = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "sapium".to_string());
 
         let agent_ctx = AgentContext {
+            workspace_ref: format!("ws:{}", self.active_space + 1),
             workspace_name: dir_basename(&self.working_dir),
             workspace_root: self.working_dir.display().to_string(),
+            active_dir: cwd.display().to_string(),
+            active_feature_summary: self.active_feature_prompt_summary(cx),
             buffer_coord: coord,
             active_title,
             active_file_path,
+            active_protected,
             selected_text,
             open_buffers,
+            active_tasks,
             sapium_exe: exe_path,
         };
         let full_prompt = build_agent_prompt(&prompt, &agent_ctx);
@@ -1643,15 +2972,66 @@ impl Workspace {
             shell_runner: None,
             output_tab_id: None,
         });
+        self.tasks_scroll_handle.scroll_to_bottom();
         self.ai_model_picker_open = false;
         self.set_status(format!("Started AI task #{id}"), cx);
     }
 
-    fn stop_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+    fn sync_task_buffer(&mut self, task_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tid, full_text)) = self
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.output_tab_id.map(|tid| (tid, t.to_markdown_document())))
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.editor.update(cx, |state, cx| {
+                set_editor_value_cursor_end(state, full_text.clone(), window, cx);
+            });
+            tab.saved_content = full_text;
+        }
+    }
+
+    fn stop_task(&mut self, task_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
             task.cancel();
+            self.sync_task_buffer(task_id, window, cx);
             self.set_status(format!("Stopped task #{task_id}"), cx);
         }
+    }
+
+    fn restart_task(
+        &mut self,
+        task_id: u64,
+        open_buf: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TaskInfoDto, String> {
+        let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return Err(format!("Task #{task_id} not found"));
+        };
+        if self.tasks[pos].kind != TaskKind::Run {
+            return Err("Only command tasks can be restarted".into());
+        }
+        self.tasks[pos].cancel();
+        let cmd = self.tasks[pos].title.clone();
+        let cwd = self.tasks[pos].cwd.clone();
+        let running = spawn_shell_command(cmd, cwd);
+        let task = &mut self.tasks[pos];
+        task.output.clear();
+        task.live_status = Some("Restarting…".into());
+        task.status = TaskStatus::Running;
+        task.shell_runner = Some(running);
+        let dto = task.to_dto();
+
+        self.sync_task_buffer(task_id, window, cx);
+        if open_buf {
+            self.open_task_as_buffer(task_id, window, cx);
+        }
+        self.set_status(format!("Restarted task #{task_id}"), cx);
+        Ok(dto)
     }
 
     fn stop_all_tasks(&mut self, cx: &mut Context<Self>) {
@@ -1668,9 +3048,23 @@ impl Workspace {
     }
 
     fn remove_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        if self
+            .pending_task_confirm
+            .is_some_and(|p| p.task_id() == task_id)
+        {
+            self.pending_task_confirm = None;
+        }
         if let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) {
             self.tasks[pos].cancel();
             self.tasks.remove(pos);
+            cx.notify();
+        }
+    }
+
+    fn clear_finished_tasks(&mut self, cx: &mut Context<Self>) {
+        let before = self.tasks.len();
+        self.tasks.retain(|t| t.is_running());
+        if self.tasks.len() != before {
             cx.notify();
         }
     }
@@ -1680,6 +3074,7 @@ impl Workspace {
             task.cancel();
         }
         self.tasks.clear();
+        self.pending_task_confirm = None;
         self.ai_conversation_id = None;
         cx.notify();
     }
@@ -1837,7 +3232,7 @@ impl Workspace {
         for (tid, full_text) in sync_tabs {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
                 tab.editor.update(cx, |state, cx| {
-                    state.set_value(full_text.clone(), window, cx);
+                    set_editor_value_cursor_end(state, full_text.clone(), window, cx);
                 });
                 tab.saved_content = full_text;
             }
@@ -1896,6 +3291,17 @@ impl Workspace {
             }
         }
 
+        if let Some(pending) = self.pending_task_confirm {
+            let still_running = self
+                .tasks
+                .iter()
+                .any(|t| t.id == pending.task_id() && t.is_running());
+            if !still_running {
+                self.pending_task_confirm = None;
+                changed = true;
+            }
+        }
+
         if let Some(msg) = status_update {
             self.status_message = Some(msg.into());
         }
@@ -1919,9 +3325,18 @@ impl Workspace {
 
     fn on_toggle_preview(&mut self, _: &TogglePreview, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_binary()) {
+            self.set_status("Binary file — preview only", cx);
+            return;
+        }
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_scratch) {
+            self.layout = LayoutMode::Buffer;
+            self.set_status("Temporary buffer is plain text — save with ⌘S to preview", cx);
+            return;
+        }
         if !self.active_supports_preview(cx) {
             self.layout = LayoutMode::Buffer;
-            self.set_status("Preview is only enabled for Markdown & Cirru files", cx);
+            self.set_status("Preview is only enabled for Markdown, Cirru & .env files", cx);
             return;
         }
         self.layout = self.layout.toggled();
@@ -1931,6 +3346,10 @@ impl Workspace {
 
     fn on_layout_buffer(&mut self, _: &LayoutBuffer, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_binary()) {
+            self.set_status("Binary file — preview only", cx);
+            return;
+        }
         self.layout = LayoutMode::Buffer;
         self.focus_active_editor(window, cx);
         cx.notify();
@@ -1938,8 +3357,13 @@ impl Workspace {
 
     fn on_layout_preview(&mut self, _: &LayoutPreview, _: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_scratch) {
+            self.layout = LayoutMode::Buffer;
+            self.set_status("Temporary buffer is plain text — save with ⌘S to preview", cx);
+            return;
+        }
         if !self.active_supports_preview(cx) {
-            self.set_status("Preview is only enabled for Markdown & Cirru files", cx);
+            self.set_status("Preview is only enabled for Markdown, Cirru & .env files", cx);
             return;
         }
         self.layout = LayoutMode::Preview;
@@ -1968,6 +3392,13 @@ impl Workspace {
     ) {
         self.palette_open = false;
         self.preview_mode = PreviewMode::Markdown;
+        self.layout = LayoutMode::Preview;
+        cx.notify();
+    }
+
+    fn on_preview_env(&mut self, _: &PreviewModeEnv, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.preview_mode = PreviewMode::Env;
         self.layout = LayoutMode::Preview;
         cx.notify();
     }
@@ -2150,6 +3581,10 @@ impl Workspace {
             if !self.voice_last_partial.is_empty() {
                 let last = std::mem::take(&mut self.voice_last_partial);
                 self.voice_base_text = append_voice_segment(&self.voice_base_text, &last);
+                let committed = self.voice_base_text.clone();
+                self.ai_input.update(cx, |input, cx| {
+                    set_textarea_value_cursor_end(input, committed, window, cx);
+                });
             }
             self.set_status("Voice dictation stopped", cx);
             return;
@@ -2158,8 +3593,14 @@ impl Workspace {
         self.voice_base_text = existing;
         self.voice_last_partial.clear();
         self.voice_running = Some(spawn_voice_dictation("zh-CN"));
-        let focus = self.ai_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        self.ai_input.update(cx, |input, cx| {
+            let end = input.text().len();
+            if input.selected_range() != (end..end) {
+                input.set_selected_range(end..end, cx);
+            }
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
         self.set_status("Starting voice dictation…", cx);
     }
 
@@ -2195,7 +3636,7 @@ impl Workspace {
                     self.voice_last_partial = text.clone();
                     let combined = append_voice_segment(&self.voice_base_text, &text);
                     self.ai_input.update(cx, |input, cx| {
-                        input.set_value(combined, window, cx);
+                        set_textarea_value_cursor_end(input, combined, window, cx);
                     });
                 }
                 VoiceEvent::Final(text) => {
@@ -2204,7 +3645,7 @@ impl Workspace {
                         self.voice_base_text = append_voice_segment(&self.voice_base_text, &text);
                         let committed = self.voice_base_text.clone();
                         self.ai_input.update(cx, |input, cx| {
-                            input.set_value(committed, window, cx);
+                            set_textarea_value_cursor_end(input, committed, window, cx);
                         });
                     }
                 }
@@ -2220,9 +3661,47 @@ impl Workspace {
             if !self.voice_last_partial.is_empty() {
                 let last = std::mem::take(&mut self.voice_last_partial);
                 self.voice_base_text = append_voice_segment(&self.voice_base_text, &last);
+                let committed = self.voice_base_text.clone();
+                self.ai_input.update(cx, |input, cx| {
+                    set_textarea_value_cursor_end(input, committed, window, cx);
+                });
             }
             self.voice_running = None;
         }
+        cx.notify();
+    }
+
+    fn toggle_composer_cmd_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.ai_input.read(cx).value().to_string();
+        if !self.composer_cmd_mode
+            && let Some(stripped) = strip_run_prefix(&current)
+        {
+            // User typed `$ ...` in AI mode and clicked the CMD badge to return to AI mode.
+            let stripped_owned = stripped.to_string();
+            self.ai_input.update(cx, |input, cx| {
+                set_textarea_value_cursor_end(input, stripped_owned, window, cx);
+                input.set_placeholder("Type or dictate for AI, or `$ <cmd>`…", window, cx);
+                let fh = input.focus_handle(cx);
+                window.focus(&fh, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.composer_cmd_mode = !self.composer_cmd_mode;
+        if self.composer_cmd_mode {
+            self.ai_model_picker_open = false;
+            self.ai_effort_picker_open = false;
+        }
+        let ph = if self.composer_cmd_mode {
+            "Run shell command in current workspace…"
+        } else {
+            "Type or dictate for AI, or `$ <cmd>`…"
+        };
+        self.ai_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+            let fh = input.focus_handle(cx);
+            window.focus(&fh, cx);
+        });
         cx.notify();
     }
 
@@ -2241,9 +3720,11 @@ impl Workspace {
             input.set_value("", window, cx);
         });
 
-        // `$ <command>` launches a command task; plain text launches an AI task.
+        // Explicit `$ <command>` prefix or toggled Command mode runs a shell task; otherwise AI task.
         if let Some(cmd) = strip_run_prefix(&prompt) {
-            self.start_run_task(cmd.to_string(), cx);
+            self.start_run_task_with_opts(cmd.to_string(), None, false, window, cx);
+        } else if self.composer_cmd_mode {
+            self.start_run_task_with_opts(prompt, None, false, window, cx);
         } else {
             self.start_ai_task(prompt, cx);
         }
@@ -2377,7 +3858,13 @@ impl Workspace {
                 ),
         );
 
-        // Bookmark Workspaces: switching swaps the entire workspace below (sidebar, buffers, tasks).
+        // Bookmark Workspaces: pinned workspaces on the left + at most one temporary workspace
+        // on the far right (with Swap + Pin), or a `+` button when no temporary workspace exists.
+        let secondary_bg = theme.secondary;
+        let hover_muted = theme.muted.opacity(0.35);
+        let has_temp_space = (0..self.spaces.len())
+            .any(|i| !self.bookmarks.is_pinned(self.space_root_dir(i)));
+
         for (idx, space) in self.spaces.iter().enumerate() {
             let is_current = idx == self.active_space;
             let dir = if is_current {
@@ -2387,7 +3874,24 @@ impl Workspace {
             };
             let is_pinned = self.bookmarks.is_pinned(dir);
             let name = dir_basename(dir);
-            let full_tip = short_dir_label(dir);
+            let full_tip = if is_pinned {
+                short_dir_label(dir)
+            } else {
+                format!(
+                    "{} (Temporary — click Swap to change folder or ☆ to pin)",
+                    short_dir_label(dir)
+                )
+            };
+
+            if !is_pinned && idx > 0 {
+                bookmarks_row = bookmarks_row.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx_1()
+                        .bg(border.opacity(0.8)),
+                );
+            }
 
             bookmarks_row = bookmarks_row.child(
                 div()
@@ -2398,79 +3902,144 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .px_2p5()
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(if is_current {
                         active_bg
+                    } else if !is_pinned {
+                        secondary_bg.opacity(0.45)
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .text_size(px(12.5))
+                    .text_size(if is_pinned { px(12.5) } else { px(12.0) })
                     .text_color(if is_current { fg } else { muted_fg })
-                    .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
+                    .hover(move |s| s.bg(hover_muted).text_color(fg))
                     .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_to_space(idx, window, cx);
+                        if idx == this.active_space {
+                            let root = this.working_dir.clone();
+                            this.open_dir_view(root, window, cx);
+                        } else {
+                            this.switch_to_space(idx, window, cx);
+                        }
                     }))
-                    .child(div().truncate().child(name))
                     .child(
                         div()
-                            .id(ElementId::Name(format!("top-bm-pin-{idx}").into()))
-                            .p_0p5()
-                            .rounded_sm()
-                            .text_color(if is_current {
-                                muted_fg
-                            } else {
-                                muted_fg.opacity(0.45)
-                            })
-                            .hover(|s| s.text_color(fg))
-                            .tooltip(move |window, cx| {
-                                let label = if is_pinned {
-                                    "Unpin Workspace"
-                                } else {
-                                    "Pin Workspace"
-                                };
-                                Tooltip::new(label).build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if is_pinned {
-                                    this.unpin_space_at(idx, cx);
-                                } else if is_current {
-                                    this.on_pin_current_folder(&PinCurrentFolder, window, cx);
-                                }
-                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
                             .child(
-                                Icon::new(if is_pinned {
-                                    IconName::StarFill
-                                } else {
-                                    IconName::Star
-                                })
-                                .size(px(11.0)),
+                                div()
+                                    .truncate()
+                                    .when(!is_pinned, |el| el.font_family("Menlo"))
+                                    .child(name),
+                            )
+                            .when(!is_pinned, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(accent.opacity(0.14))
+                                        .font_family("Menlo")
+                                        .text_size(px(9.5))
+                                        .text_color(accent.opacity(0.9))
+                                        .flex_shrink_0()
+                                        .child("temp"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_0p5()
+                            .when(!is_pinned, |el| {
+                                el.child(
+                                    div()
+                                        .id(ElementId::Name(format!("top-bm-swap-{idx}").into()))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .text_color(if is_current {
+                                            muted_fg
+                                        } else {
+                                            muted_fg.opacity(0.6)
+                                        })
+                                        .hover(move |s| s.text_color(fg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Swap Temporary Workspace Folder…")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.prompt_temp_space_folder(true, window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Replace).size(px(11.0))),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("top-bm-pin-{idx}").into()))
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .text_color(if is_current {
+                                        muted_fg
+                                    } else {
+                                        muted_fg.opacity(0.45)
+                                    })
+                                    .hover(move |s| s.text_color(fg))
+                                    .tooltip(move |window, cx| {
+                                        let label = if is_pinned {
+                                            "Unpin Workspace"
+                                        } else {
+                                            "Pin Workspace"
+                                        };
+                                        Tooltip::new(label).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if is_pinned {
+                                            this.unpin_space_at(idx, cx);
+                                        } else {
+                                            this.pin_space_at(idx, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(if is_pinned {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        })
+                                        .size(px(11.0)),
+                                    ),
                             ),
                     ),
             );
         }
 
-        // `+` button: add a new Bookmark Workspace by choosing its base folder
-        bookmarks_row = bookmarks_row.child(
-            div()
-                .id("top-add-bm-btn")
-                .p_1p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(muted_fg.opacity(0.75))
-                .hover(|s| s.bg(theme.muted.opacity(0.45)).text_color(fg))
-                .tooltip(|window, cx| {
-                    Tooltip::new("New Workspace…").build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.add_new_bookmark_space(window, cx);
-                }))
-                .child(Icon::new(IconName::Plus).size(px(12.0))),
-        );
+        // `+` button: only shown when no temporary workspace exists yet.
+        if !has_temp_space {
+            bookmarks_row = bookmarks_row.child(
+                div()
+                    .id("top-add-bm-btn")
+                    .p_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(muted_fg.opacity(0.75))
+                    .hover(move |s| s.bg(hover_muted).text_color(fg))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("New Temporary Workspace…").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.prompt_temp_space_folder(false, window, cx);
+                    }))
+                    .child(Icon::new(IconName::Plus).size(px(12.0))),
+            );
+        }
 
         let drag_spacer = div()
             .flex_1()
@@ -2552,24 +4121,63 @@ impl Workspace {
 
         let (left_label, compact_coord, stats_short) =
             if let Some(tab) = self.tabs.get(self.active_tab) {
-                let ed = tab.editor.read(cx);
-                let pos = ed.cursor_position();
-                let stats = compute_stats(ed.value().as_ref());
+                let active_dir = self.effective_active_dir(cx);
                 let name = self
                     .status_message
                     .as_ref()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
-                        tab.path
-                            .as_ref()
-                            .map(|p| short_dir_label(p))
-                            .unwrap_or_else(|| tab.title.to_string())
+                        if tab.is_dir() {
+                            short_dir_label(&active_dir)
+                        } else if tab.is_scratch {
+                            format!("{} · {} [temp]", short_dir_label(&active_dir), tab.title)
+                        } else {
+                            let file_disp = tab
+                                .path
+                                .as_ref()
+                                .and_then(|p| p.strip_prefix(&self.working_dir).ok())
+                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| tab.title.to_string());
+                            format!("{} · {}", short_dir_label(&active_dir), file_disp)
+                        }
                     });
-                (
-                    name,
-                    format!("#{} · {}:{}", tab.id, pos.line + 1, pos.character + 1),
-                    format!("{}w", stats.words),
-                )
+                if let Some(dv) = &tab.dir_viewer {
+                    (
+                        name,
+                        format!("buf:{} · {}", tab.id, dv.read(cx).short_status_label(SystemTime::now())),
+                        String::new(),
+                    )
+                } else if let Some(bv) = &tab.binary_viewer {
+                    (
+                        name,
+                        format!(
+                            "buf:{} · {} · {}",
+                            tab.id,
+                            bv.read(cx).short_status_label(),
+                            format_file_size(tab.disk_len)
+                        ),
+                        String::new(),
+                    )
+                } else {
+                    let feature = self.tab_feature_kind(self.active_tab, cx);
+                    let ed = tab.editor.read(cx);
+                    let pos = ed.cursor_position();
+                    let stats = compute_stats(ed.value().as_ref());
+                    let badge = match feature {
+                        "env_preview" => {
+                            format!("buf:{} · env:{}", tab.id, tab.env_viewer.read(cx).mask_mode_str())
+                        }
+                        "calcit_viewer" => format!("buf:{} · calcit", tab.id),
+                        "cirru_preview" => format!("buf:{} · cirru", tab.id),
+                        "markdown_preview" => format!("buf:{} · md:preview", tab.id),
+                        _ if tab.is_scratch => {
+                            format!("buf:{} · temp · {}:{}", tab.id, pos.line + 1, pos.character + 1)
+                        }
+                        _ => format!("buf:{} · {}:{}", tab.id, pos.line + 1, pos.character + 1),
+                    };
+                    (name, badge, format!("{}w", stats.words))
+                }
             } else {
                 (String::new(), String::new(), String::new())
             };
@@ -2631,6 +4239,12 @@ impl Workspace {
             return div()
                 .size_full()
                 .child(tab.calcit_viewer.clone())
+                .into_any_element();
+        }
+        if resolved == ResolvedPreview::Env {
+            return div()
+                .size_full()
+                .child(tab.env_viewer.clone())
                 .into_any_element();
         }
 
@@ -2768,6 +4382,11 @@ impl Workspace {
         let tab_bar = theme.tab_bar;
         let danger = theme.danger;
         let running_count = self.tasks.iter().filter(|t| t.is_running()).count();
+        let finished_count = self.tasks.len().saturating_sub(running_count);
+        let active_dir = self.effective_active_dir(cx);
+        let active_dir_short = short_dir_label(&active_dir);
+        let active_dir_base = dir_basename(&active_dir);
+        let active_dir_tip = active_dir_short.clone();
 
         let header = div()
             .flex()
@@ -2780,6 +4399,8 @@ impl Workspace {
             .border_color(border)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2788,9 +4409,29 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
                     .child("Tasks")
+                    .child(
+                        div()
+                            .id("tasks-active-dir-badge")
+                            .min_w_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(secondary.opacity(0.65))
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::NORMAL)
+                            .text_size(px(10.5))
+                            .text_color(muted_fg)
+                            .truncate()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("Active directory: {active_dir_tip}"))
+                                    .build(window, cx)
+                            })
+                            .child(active_dir_base),
+                    )
                     .when(running_count > 0, |el| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(accent)
                                 .child(format!("{running_count} running")),
@@ -2803,7 +4444,7 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .when(!self.tasks.is_empty(), |el| {
+                    .when(finished_count > 0, |el| {
                         el.child(
                             div()
                                 .id("tasks-clear-btn")
@@ -2814,10 +4455,14 @@ impl Workspace {
                                 .text_xs()
                                 .text_color(muted_fg)
                                 .hover(|s| s.text_color(fg))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear finished tasks (running tasks are kept)")
+                                        .build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_tasks(cx);
+                                    this.clear_finished_tasks(cx);
                                 }))
-                                .child("Clear"),
+                                .child("Clear Done"),
                         )
                     })
                     .child(
@@ -2853,14 +4498,19 @@ impl Workspace {
                     .child("Each run creates a task card here — click any card to open it as a Buffer (with Preview)."),
             );
         } else {
-            // Newest task cards at top for immediate visibility.
-            for task in self.tasks.iter().rev() {
+            // Chronological order: older tasks at top, newest tasks at bottom near the composer.
+            for task in &self.tasks {
                 cards_col = cards_col.child(self.render_task_card(task, cx));
             }
         }
 
         let current_input = self.ai_input.read(cx).value();
-        let is_run_mode = strip_run_prefix(current_input.as_ref()).is_some();
+        let is_run_mode =
+            self.composer_cmd_mode || strip_run_prefix(current_input.as_ref()).is_some();
+        let cmd_accent: Hsla = rgb(0x10b981).into();
+        let cmd_bright: Hsla = rgb(0x34d399).into();
+        let cmd_surface: Hsla = rgb(0x064e3b).into();
+
         let base_model_label = self.ai_selected_base_model.clone();
         let available_efforts = self
             .current_model_group()
@@ -2870,40 +4520,65 @@ impl Workspace {
         let effort_label = self.ai_model_effort.short_label();
 
         let is_listening = self.voice_running.is_some();
+        let mode_toggle_btn = div()
+            .id("composer-mode-toggle-btn")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(if is_run_mode {
+                cmd_accent.opacity(0.65)
+            } else {
+                border.opacity(0.8)
+            })
+            .bg(if is_run_mode {
+                cmd_accent.opacity(0.2)
+            } else {
+                secondary
+            })
+            .cursor_pointer()
+            .font_family("Menlo")
+            .text_size(px(11.0))
+            .text_color(if is_run_mode { cmd_bright } else { fg })
+            .hover(move |s| {
+                if is_run_mode {
+                    s.bg(cmd_accent.opacity(0.3))
+                } else {
+                    s.bg(muted)
+                }
+            })
+            .tooltip(move |window, cx| {
+                let tip = if is_run_mode {
+                    "Command Mode active — click to switch back to AI"
+                } else {
+                    "AI Mode active — click to switch to Shell Command mode"
+                };
+                Tooltip::new(tip).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_composer_cmd_mode(window, cx);
+            }))
+            .child(
+                Icon::new(if is_run_mode {
+                    IconName::SquareTerminal
+                } else {
+                    IconName::Bot
+                })
+                .size(px(11.0)),
+            )
+            .child(if is_run_mode { "CMD" } else { "AI" });
+
         let bottom_controls = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_1p5()
-            .child(if is_run_mode {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(secondary)
-                            .text_color(fg)
-                            .font_family("Menlo")
-                            .child("RUN"),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(short_dir_label(&self.working_dir)),
-                    )
-                    .into_any_element()
-            } else {
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -2911,57 +4586,77 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child(mode_toggle_btn)
+                    .child(if is_run_mode {
                         div()
-                            .id("composer-model-btn")
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(cmd_bright.opacity(0.8))
+                            .truncate()
+                            .child(active_dir_short)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .hover(|s| s.bg(muted.opacity(0.45)).text_color(fg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_model_picker_open = !this.ai_model_picker_open;
-                                this.ai_effort_picker_open = false;
-                                cx.notify();
-                            }))
-                            .child(div().truncate().child(base_model_label))
-                            .child(if self.ai_model_picker_open { "▲" } else { "▼" }),
-                    )
-                    .when(has_efforts, |el| {
-                        el.child(
-                            div()
-                                .id("composer-effort-btn")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(border.opacity(0.75))
-                                .bg(secondary)
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .hover(|s| s.bg(muted).text_color(fg))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Reasoning Effort (Low / Med / High)")
-                                        .build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_effort_picker_open = !this.ai_effort_picker_open;
-                                    this.ai_model_picker_open = false;
-                                    cx.notify();
-                                }))
-                                .child(effort_label),
-                        )
-                    })
-                    .into_any_element()
-            })
+                            .child(
+                                div()
+                                    .id("composer-model-btn")
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .hover(|s| s.bg(muted.opacity(0.45)).text_color(fg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_model_picker_open = !this.ai_model_picker_open;
+                                        this.ai_effort_picker_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(div().truncate().child(base_model_label))
+                                    .child(if self.ai_model_picker_open { "▲" } else { "▼" }),
+                            )
+                            .when(has_efforts, |el| {
+                                el.child(
+                                    div()
+                                        .id("composer-effort-btn")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(border.opacity(0.75))
+                                        .bg(secondary)
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .hover(|s| s.bg(muted).text_color(fg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Reasoning Effort (Low / Med / High)")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ai_effort_picker_open = !this.ai_effort_picker_open;
+                                            this.ai_model_picker_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(effort_label),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -3021,12 +4716,26 @@ impl Workspace {
                             .py_1()
                             .rounded_sm()
                             .border_1()
-                            .border_color(border)
+                            .border_color(if is_run_mode {
+                                cmd_accent.opacity(0.65)
+                            } else {
+                                border
+                            })
                             .cursor_pointer()
-                            .bg(secondary)
+                            .bg(if is_run_mode {
+                                cmd_accent.opacity(0.22)
+                            } else {
+                                secondary
+                            })
                             .text_xs()
-                            .text_color(fg)
-                            .hover(|s| s.bg(muted).border_color(muted_fg.opacity(0.6)))
+                            .text_color(if is_run_mode { cmd_bright } else { fg })
+                            .hover(move |s| {
+                                if is_run_mode {
+                                    s.bg(cmd_accent.opacity(0.34))
+                                } else {
+                                    s.bg(muted).border_color(muted_fg.opacity(0.6))
+                                }
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_ai_prompt(window, cx);
                             }))
@@ -3123,12 +4832,27 @@ impl Workspace {
             .gap_1p5()
             .p_2p5()
             .border_t_1()
-            .border_color(border)
-            .bg(tab_bar)
+            .border_color(if is_run_mode {
+                cmd_accent.opacity(0.55)
+            } else {
+                border
+            })
+            .bg(if is_run_mode {
+                cmd_surface.opacity(0.26)
+            } else {
+                tab_bar
+            })
             .when_some(model_picker, |el, picker| el.child(picker))
             .child(
                 div()
                     .w_full()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if is_run_mode {
+                        cmd_accent.opacity(0.45)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .font_family("Menlo")
                     .child(Textarea::new(&self.ai_input)),
             )
@@ -3147,7 +4871,9 @@ impl Workspace {
             .child(
                 div()
                     .id("tasks-rail-scroll")
+                    .track_scroll(&self.tasks_scroll_handle)
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .child(cards_col),
             )
@@ -3161,19 +4887,28 @@ impl Workspace {
         let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
+        let danger = theme.danger;
+        let secondary = theme.secondary;
 
         let task_id = task.id;
         let is_running = task.is_running();
+        let is_cmd_task = task.kind == TaskKind::Run;
         let has_output = !task.output.is_empty();
+        let pending_confirm = if is_running {
+            self.pending_task_confirm
+                .filter(|p| p.task_id() == task_id)
+        } else {
+            None
+        };
         let kind_badge = match task.kind {
-            TaskKind::Ai => "AI",
-            TaskKind::Run => "RUN",
+            TaskKind::Ai => format!("AI #{task_id}"),
+            TaskKind::Run => format!("CMD #{task_id}"),
         };
         let (status_label, status_color) = match task.status {
             TaskStatus::Running => ("Running…".to_string(), accent),
             TaskStatus::Done(0) => ("✓".to_string(), rgb(0x22c55e).into()),
-            TaskStatus::Done(code) => (format!("✗ {code}"), theme.danger),
-            TaskStatus::Failed => ("✗".to_string(), theme.danger),
+            TaskStatus::Done(code) => (format!("✗ {code}"), danger),
+            TaskStatus::Failed => ("✗".to_string(), danger),
         };
         let title_text = match task.kind {
             TaskKind::Ai => task.title.clone(),
@@ -3182,9 +4917,17 @@ impl Workspace {
         let tail = task.tail_preview(3);
 
         div()
+            .flex_shrink_0()
+            .max_h(if pending_confirm.is_some() {
+                px(156.0)
+            } else {
+                px(124.0)
+            })
             .rounded_md()
             .border_1()
-            .border_color(if is_running {
+            .border_color(if pending_confirm.is_some() {
+                danger.opacity(0.6)
+            } else if is_running {
                 accent.opacity(0.45)
             } else {
                 border.opacity(0.85)
@@ -3216,7 +4959,7 @@ impl Workspace {
                                 div()
                                     .px_1()
                                     .rounded_sm()
-                                    .bg(theme.secondary)
+                                    .bg(secondary)
                                     .text_size(px(10.0))
                                     .font_family("Menlo")
                                     .text_color(muted_fg)
@@ -3251,13 +4994,33 @@ impl Workspace {
                                         .py_0p5()
                                         .rounded_sm()
                                         .cursor_pointer()
-                                        .bg(theme.danger.opacity(0.16))
+                                        .bg(danger.opacity(0.16))
                                         .text_xs()
-                                        .text_color(theme.danger)
+                                        .text_color(danger)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.stop_task(task_id, cx);
+                                            this.pending_task_confirm =
+                                                Some(PendingTaskConfirm::Stop(task_id));
+                                            cx.notify();
                                         }))
                                         .child("Stop"),
+                                )
+                            })
+                            .when(is_cmd_task, |el| {
+                                el.child(
+                                    div()
+                                        .id(ElementId::Name(format!("task-restart-{task_id}").into()))
+                                        .p_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_color(muted_fg)
+                                        .hover(move |s| s.text_color(fg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Restart Command Task").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let _ = this.restart_task(task_id, false, window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::RotateCw).size(px(11.0))),
                                 )
                             })
                             .when(has_output, |el| {
@@ -3270,7 +5033,7 @@ impl Workspace {
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(muted_fg)
-                                        .hover(|s| s.text_color(fg))
+                                        .hover(move |s| s.text_color(fg))
                                         .tooltip(|window, cx| {
                                             Tooltip::new("Insert output into active buffer")
                                                 .build(window, cx)
@@ -3288,7 +5051,7 @@ impl Workspace {
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .text_color(muted_fg)
-                                    .hover(|s| s.text_color(fg))
+                                    .hover(move |s| s.text_color(fg))
                                     .tooltip(|window, cx| {
                                         Tooltip::new("Open as Buffer (supports Preview)")
                                             .build(window, cx)
@@ -3305,24 +5068,117 @@ impl Workspace {
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .text_color(muted_fg.opacity(0.65))
-                                    .hover(|s| s.text_color(fg))
+                                    .hover(move |s| s.text_color(fg))
+                                    .tooltip(move |window, cx| {
+                                        let tip = if is_running {
+                                            "Close Running Task (requires confirmation)"
+                                        } else {
+                                            "Close Task Card"
+                                        };
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_task(task_id, cx);
+                                        if is_running {
+                                            this.pending_task_confirm =
+                                                Some(PendingTaskConfirm::Close(task_id));
+                                            cx.notify();
+                                        } else {
+                                            this.remove_task(task_id, cx);
+                                        }
                                     }))
                                     .child(Icon::new(IconName::Close).size(px(11.0))),
                             ),
                     ),
             )
+            .when_some(pending_confirm, |el, confirm| {
+                let is_close = matches!(confirm, PendingTaskConfirm::Close(_));
+                let prompt_text = if is_close {
+                    "Still running — stop & close?"
+                } else {
+                    "Still running — stop task?"
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .bg(danger.opacity(0.12))
+                        .border_b_1()
+                        .border_color(danger.opacity(0.35))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(danger)
+                                .truncate()
+                                .child(prompt_text),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("task-confirm-yes-{task_id}").into(),
+                                        ))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(danger.opacity(0.22))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(danger)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pending_task_confirm = None;
+                                            if is_close {
+                                                this.remove_task(task_id, cx);
+                                            } else {
+                                                this.stop_task(task_id, window, cx);
+                                            }
+                                        }))
+                                        .child("Confirm"),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("task-confirm-no-{task_id}").into(),
+                                        ))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(secondary)
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .hover(move |s| s.text_color(fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_task_confirm = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id(ElementId::Name(format!("task-tail-{task_id}").into()))
+                    .max_h(px(68.0))
+                    .overflow_hidden()
                     .px_2p5()
                     .py_1p5()
                     .cursor_pointer()
                     .font_family("Menlo")
                     .text_xs()
                     .text_color(muted_fg)
-                    .hover(|s| s.text_color(fg))
+                    .hover(move |s| s.text_color(fg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_task_as_buffer(task_id, window, cx);
                     }))
@@ -3401,88 +5257,206 @@ impl Workspace {
             .px_1p5()
             .pb_1p5();
 
+        let secondary_bg = theme.secondary;
+        let hover_row_bg = theme.muted.opacity(0.4);
+        let active_row_bg = theme.background;
+        let weak_open = cx.entity().downgrade();
         for (idx, tab) in self.tabs.iter().enumerate() {
             let is_active = idx == self.active_tab;
             let dirty = tab.is_dirty(cx);
+            let is_dir_tab = tab.is_dir();
+            let is_scratch = tab.is_scratch;
+            let dir_tab_path = if is_dir_tab { tab.path.clone() } else { None };
             let title = tab.title.clone();
-            let full_tip = tab
-                .path
-                .as_ref()
-                .map(|p| short_dir_label(p))
-                .unwrap_or_else(|| title.to_string());
+            let full_tip = if is_scratch {
+                "Temporary plain-text buffer (⌘S to save to disk)".to_string()
+            } else {
+                tab.path
+                    .as_ref()
+                    .map(|p| short_dir_label(p))
+                    .unwrap_or_else(|| title.to_string())
+            };
 
-            list = list.child(
-                div()
-                    .id(ElementId::Name(format!("doc-item-{}", tab.id).into()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        theme.background
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(theme.muted.opacity(0.4)))
-                    .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab_index(idx, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .when(dirty, |el| {
-                                el.child(div().text_xs().text_color(accent).child("●"))
-                            })
-                            .child(
+            let row = div()
+                .id(ElementId::Name(format!("doc-item-{}", tab.id).into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_active {
+                    active_row_bg
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(move |s| s.bg(hover_row_bg))
+                .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_tab_index(idx, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .when(is_dir_tab, |el| {
+                            el.child(
+                                Icon::new(IconName::Folder)
+                                    .size(px(11.0))
+                                    .text_color(if is_active { fg } else { muted_fg }),
+                            )
+                        })
+                        .when(dirty, |el| {
+                            el.child(div().text_xs().text_color(accent).child("●"))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_active { fg } else { muted_fg })
+                                .truncate()
+                                .child(title),
+                        )
+                        .when(is_scratch, |el| {
+                            el.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(if is_active { fg } else { muted_fg })
-                                    .truncate()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(secondary_bg)
+                                    .font_family("Menlo")
+                                    .text_size(px(9.5))
+                                    .text_color(muted_fg)
+                                    .flex_shrink_0()
+                                    .child("temp"),
+                            )
+                        }),
+                )
+                .when(!is_scratch, |el| {
+                    el.child(
                         div()
                             .id(ElementId::Name(format!("doc-close-{}", tab.id).into()))
                             .p_0p5()
                             .rounded_sm()
                             .text_color(muted_fg.opacity(0.5))
-                            .hover(|s| s.text_color(fg))
+                            .hover(move |s| s.text_color(fg))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab_at(idx, window, cx);
                             }))
                             .child(Icon::new(IconName::Close).size(px(12.0))),
-                    ),
-            );
+                    )
+                });
+
+            if let Some(dpath) = dir_tab_path {
+                let w_ws = weak_open.clone();
+                list = list.child(row.context_menu(move |menu, _, _| {
+                    let p_ws = dpath.clone();
+                    let p_finder = dpath.clone();
+                    let w = w_ws.clone();
+                    menu.item(
+                        PopupMenuItem::new("Add as New Workspace")
+                            .icon(IconName::Plus)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ws) = w.upgrade() {
+                                    ws.update(cx, |this, cx| {
+                                        this.add_folder_as_workspace(p_ws.clone(), window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Reveal in Finder")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, _| {
+                                reveal_in_finder(&p_finder);
+                            }),
+                    )
+                }));
+            } else if is_scratch {
+                let w_save = weak_open.clone();
+                list = list.child(row.context_menu(move |menu, _, _| {
+                    let ws1 = w_save.clone();
+                    menu.item(
+                        PopupMenuItem::new("Save As… (⌘S)")
+                            .icon(IconName::FileText)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ws) = ws1.upgrade() {
+                                    ws.update(cx, |this, cx| {
+                                        this.select_tab_index(idx, window, cx);
+                                        this.on_save_file(&SaveFile, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                }));
+            } else {
+                list = list.child(row);
+            }
         }
 
+        let active_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
+        let root_view_active = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|t| t.is_dir() && t.path.as_ref() == Some(&self.working_dir));
+
         let dir_header = div()
+            .id("sidebar-root-dir-row")
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_1()
             .px_2p5()
             .py_1p5()
             .border_t_1()
             .border_color(border.opacity(0.65))
+            .cursor_pointer()
+            .bg(if root_view_active {
+                theme.background
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| s.bg(theme.muted.opacity(0.35)))
+            .tooltip(|window, cx| {
+                Tooltip::new("Click to open Workspace Directory View (⌘⇧E)").build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                let dir = this.working_dir.clone();
+                this.open_dir_view(dir, window, cx);
+            }))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(muted_fg.opacity(0.65))
-                    .truncate()
-                    .child(dir_basename(&self.working_dir)),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .size(px(11.0))
+                            .text_color(if root_view_active { fg } else { muted_fg.opacity(0.65) }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if root_view_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if root_view_active { fg } else { muted_fg.opacity(0.8) })
+                            .truncate()
+                            .child(dir_basename(&self.working_dir)),
+                    ),
             )
             .child(
                 div()
@@ -3490,18 +5464,95 @@ impl Workspace {
                     .p_0p5()
                     .rounded_sm()
                     .cursor_pointer()
-                    .text_color(muted_fg.opacity(0.5))
+                    .text_color(muted_fg.opacity(0.45))
                     .hover(|s| s.text_color(fg))
                     .tooltip(|window, cx| {
                         Tooltip::new("Change Workspace Root Folder…").build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
                         this.on_open_folder(&OpenFolder, window, cx);
                     }))
-                    .child(Icon::new(IconName::FolderOpen).size(px(11.0))),
+                    .child(Icon::new(IconName::Settings2).size(px(11.0))),
             );
 
-        let active_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
+        let weak_ws = cx.entity().downgrade();
+        let ws_root_for_menu = self.working_dir.clone();
+        let sidebar_ctx_menu = move |path: PathBuf, is_dir: bool| {
+            let weak = weak_ws.clone();
+            let root = ws_root_for_menu.clone();
+            move |mut menu: PopupMenu, _window: &mut Window, _cx: &mut Context<PopupMenu>| {
+                let p_open = path.clone();
+                let w_open = weak.clone();
+                if is_dir {
+                    let p_ws = path.clone();
+                    let w_ws = weak.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Add as New Workspace")
+                                .icon(IconName::Plus)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(ws) = w_ws.upgrade() {
+                                        ws.update(cx, |this, cx| {
+                                            this.add_folder_as_workspace(p_ws.clone(), window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Open Folder View")
+                                .icon(IconName::LayoutDashboard)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(ws) = w_open.upgrade() {
+                                        ws.update(cx, |this, cx| {
+                                            this.open_dir_view(p_open.clone(), window, cx);
+                                        });
+                                    }
+                                }),
+                        );
+                } else {
+                    menu = menu.item(
+                        PopupMenuItem::new("Open in Buffer")
+                            .icon(IconName::FileText)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ws) = w_open.upgrade() {
+                                    ws.update(cx, |this, cx| {
+                                        this.open_path(p_open.clone(), None, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
+                let p_finder = path.clone();
+                let p_copy = path.clone();
+                let p_rel = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Reveal in Finder")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, _| {
+                                reveal_in_finder(&p_finder);
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Copy Path")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    p_copy.display().to_string(),
+                                ));
+                            }),
+                    )
+                    .item(PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(p_rel.clone()));
+                    }))
+            }
+        };
+
         let mut tree_list = div()
             .id("dir-tree-scroll")
             .flex_1()
@@ -3513,19 +5564,12 @@ impl Workspace {
             .pb_2();
 
         // Collect all level-1 folder paths so expanding one can cleanly fold its siblings.
-        let sibling_dirs: Vec<PathBuf> = self
-            .dir_tree
-            .nodes
-            .iter()
-            .filter(|n| n.is_dir)
-            .map(|n| n.path.clone())
-            .collect();
-
         for (i, node) in self.dir_tree.nodes.iter().enumerate() {
             if node.is_dir {
-                let collapsed = self.collapsed_dirs.contains(&node.path);
+                let expanded = self.expanded_dirs.contains(&node.path);
+                let is_open_active = active_path.as_ref() == Some(&node.path);
                 let toggle_path = node.path.clone();
-                let siblings_for_click = sibling_dirs.clone();
+                let open_dir_path = node.path.clone();
 
                 tree_list = tree_list.child(
                     div()
@@ -3533,40 +5577,48 @@ impl Workspace {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .px_1p5()
+                        .gap_0p5()
+                        .px_1()
                         .py_1()
                         .rounded_sm()
                         .cursor_pointer()
+                        .bg(if is_open_active {
+                            theme.background
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .text_xs()
-                        .text_color(muted_fg)
+                        .text_color(if is_open_active { fg } else { muted_fg })
                         .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.collapsed_dirs.contains(&toggle_path) {
-                                // Expanding this folder: collapse its siblings to keep the tree focused,
-                                // while keeping the bookmark root strictly anchored.
-                                for sib in &siblings_for_click {
-                                    if sib != &toggle_path {
-                                        this.collapsed_dirs.insert(sib.clone());
-                                    }
-                                }
-                                this.collapsed_dirs.remove(&toggle_path);
-                            } else {
-                                this.collapsed_dirs.insert(toggle_path.clone());
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_dir_view(open_dir_path.clone(), window, cx);
                         }))
                         .child(
                             div()
-                                .w(px(10.0))
+                                .id(ElementId::Name(format!("tree-chevron-{i}").into()))
+                                .w(px(14.0))
+                                .flex()
+                                .justify_center()
                                 .text_size(px(10.0))
                                 .text_color(muted_fg.opacity(0.65))
-                                .child(if collapsed { "▸" } else { "▾" }),
+                                .hover(|s| s.text_color(fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.expanded_dirs.contains(&toggle_path) {
+                                        this.expanded_dirs.remove(&toggle_path);
+                                    } else {
+                                        this.expanded_dirs.clear();
+                                        this.expanded_dirs.insert(toggle_path.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if expanded { "▾" } else { "▸" }),
                         )
-                        .child(div().truncate().child(node.name.clone())),
+                        .child(div().truncate().child(node.name.clone()))
+                        .context_menu(sidebar_ctx_menu(node.path.clone(), true)),
                 );
 
-                if !collapsed {
+                if expanded {
                     for (j, child) in node.children.iter().enumerate() {
                         let cpath = child.path.clone();
                         let is_open_active = active_path.as_ref() == Some(&child.path);
@@ -3593,19 +5645,15 @@ impl Workspace {
                                 .text_color(if is_open_active {
                                     fg
                                 } else if is_dir {
-                                    muted_fg.opacity(0.65)
+                                    muted_fg.opacity(0.75)
                                 } else {
                                     muted_fg.opacity(0.78)
                                 })
                                 .hover(|s| s.bg(theme.muted.opacity(0.35)).text_color(fg))
-                                .when(is_dir, |el| {
-                                    el.tooltip(|window, cx| {
-                                        Tooltip::new("Subfolder (use ⌘P to open deeper files)")
-                                            .build(window, cx)
-                                    })
-                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if !is_dir {
+                                    if is_dir {
+                                        this.open_dir_view(cpath.clone(), window, cx);
+                                    } else {
                                         this.open_path(cpath.clone(), None, window, cx);
                                     }
                                 }))
@@ -3617,7 +5665,8 @@ impl Workspace {
                                             .child("▸"),
                                     )
                                 })
-                                .child(div().truncate().child(child.name.clone())),
+                                .child(div().truncate().child(child.name.clone()))
+                                .context_menu(sidebar_ctx_menu(child.path.clone(), is_dir)),
                         );
                     }
 
@@ -3667,7 +5716,8 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_path(fpath.clone(), None, window, cx);
                         }))
-                        .child(div().truncate().child(node.name.clone())),
+                        .child(div().truncate().child(node.name.clone()))
+                        .context_menu(sidebar_ctx_menu(node.path.clone(), false)),
                 );
             }
         }
@@ -3719,8 +5769,9 @@ impl Workspace {
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
-        let dir_label = short_dir_label(&self.working_dir);
-        let current_is_pinned = self.bookmarks.is_pinned(&self.working_dir);
+        let active_dir = self.effective_active_dir(cx);
+        let dir_label = short_dir_label(&active_dir);
+        let current_is_pinned = self.bookmarks.is_pinned(&active_dir);
         let dir_mode = self.quick_open_query.contains('/');
         let weak_query = cx.entity().downgrade();
         let weak_confirm = cx.entity().downgrade();
@@ -3737,9 +5788,10 @@ impl Workspace {
                     entity.update(cx, |this, cx| {
                         this.quick_open_query = q_owned.clone();
                         if q_owned.contains('/') {
+                            let base = this.effective_active_dir(cx);
                             this.quick_dir_matches = filter_dirs_by_slash_query(
                                 &this.quick_dir_pool,
-                                &this.working_dir,
+                                &base,
                                 &q_owned,
                             );
                         }
@@ -3787,7 +5839,18 @@ impl Workspace {
                     entity.update(cx, |this, cx| {
                         if this.quick_open_query.contains('/') {
                             if let Some(cand) = this.quick_dir_matches.get(index.row).cloned() {
-                                this.switch_working_dir(cand.path, cx);
+                                if this.tabs.get(this.active_tab).is_some_and(|t| t.is_dir()) {
+                                    this.open_dir_view(cand.path.clone(), window, cx);
+                                    this.quick_files = scan_directory_files(&cand.path, 2000);
+                                    this.quick_dir_pool = collect_directory_candidates(
+                                        &cand.path,
+                                        &this.bookmarks,
+                                        400,
+                                    );
+                                    this.quick_dir_matches = this.quick_dir_pool.clone();
+                                } else {
+                                    this.switch_working_dir(cand.path, cx);
+                                }
                                 this.quick_open_query.clear();
                                 this.quick_open_state.update(cx, |state, cx| {
                                     state.set_query("", window, cx);
@@ -3965,6 +6028,7 @@ impl Workspace {
             ("Command Palette", "⌘⇧P"),
             ("Toggle Preview (Markdown / Calcit)", "⌘⇧V"),
             ("Toggle Pinned Folders Sidebar", "⌘\\"),
+            ("Open Workspace Directory View", "⌘⇧E"),
             ("Toggle Interaction & Tasks (AI / `$ <cmd>`)", "⌘L"),
             ("Toggle Markdown Outline (TOC)", "⌘⇧O"),
             ("Copy Buffer Coordinates", "⌘⇧C"),
@@ -4133,6 +6197,12 @@ impl Workspace {
                     )
                     .item(
                         CommandItem::new()
+                            .label("Open Workspace Directory View (⌘⇧E)")
+                            .keywords(["folder", "recent", "columns", "finder", "tree", "dir"])
+                            .action(Box::new(OpenWorkspaceDirView)),
+                    )
+                    .item(
+                        CommandItem::new()
                             .label("Toggle AI Chat (Antigravity / agy)")
                             .keywords(["ai", "chat", "agy", "antigravity", "agent"])
                             .action(Box::new(ToggleAiChat)),
@@ -4231,6 +6301,12 @@ impl Workspace {
                     )
                     .item(
                         CommandItem::new()
+                            .label("Preview: Env Table (.env Masked Secrets)")
+                            .keywords(["env", "secret", "dotenv", "table"])
+                            .action(Box::new(PreviewModeEnv)),
+                    )
+                    .item(
+                        CommandItem::new()
                             .label("Toggle Soft Wrap")
                             .keywords(["word wrap"])
                             .action(Box::new(ToggleSoftWrap)),
@@ -4313,18 +6389,24 @@ impl Render for Workspace {
         let fg = theme.foreground;
 
         let main_content: AnyElement = if let Some(tab) = self.tabs.get(self.active_tab) {
-            match self.layout {
-                LayoutMode::Buffer => div()
-                    .size_full()
-                    .min_w_0()
-                    .child(
-                        Editor::new(&tab.editor)
-                            .bordered(false)
-                            .appearance(false)
-                            .h_full(),
-                    )
-                    .into_any_element(),
-                LayoutMode::Preview => self.render_preview_pane(tab, cx),
+            if let Some(dv) = &tab.dir_viewer {
+                div().size_full().child(dv.clone()).into_any_element()
+            } else if let Some(bv) = &tab.binary_viewer {
+                div().size_full().child(bv.clone()).into_any_element()
+            } else {
+                match self.layout {
+                    LayoutMode::Buffer => div()
+                        .size_full()
+                        .min_w_0()
+                        .child(
+                            Editor::new(&tab.editor)
+                                .bordered(false)
+                                .appearance(false)
+                                .h_full(),
+                        )
+                        .into_any_element(),
+                    LayoutMode::Preview => self.render_preview_pane(tab, cx),
+                }
             }
         } else {
             div().flex_1().into_any_element()
@@ -4356,12 +6438,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_pin_current_folder))
+            .on_action(cx.listener(Self::on_open_workspace_dir_view))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_layout_buffer))
             .on_action(cx.listener(Self::on_layout_preview))
             .on_action(cx.listener(Self::on_preview_auto))
             .on_action(cx.listener(Self::on_preview_cirru))
             .on_action(cx.listener(Self::on_preview_markdown))
+            .on_action(cx.listener(Self::on_preview_env))
             .on_action(cx.listener(Self::on_toggle_outline))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_soft_wrap))
@@ -4422,6 +6506,67 @@ impl Render for Workspace {
     }
 }
 
+/// Active directory rule:
+/// - If the currently selected buffer is a Directory View, use that Directory View's active folder.
+/// - If the currently selected buffer is a file (even in a nested subfolder), use the Workspace root.
+fn resolve_effective_active_dir(
+    workspace_root: &Path,
+    active_dir_view_dir: Option<&Path>,
+) -> PathBuf {
+    match active_dir_view_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => workspace_root.to_path_buf(),
+    }
+}
+
+/// If a single unpinned workspace exists and is not already at the rightmost slot (`len - 1`),
+/// returns `Some((from_idx, new_active_idx))` after moving `from_idx` to the end.
+fn compute_rightmost_unpinned_move(
+    pinned_flags: &[bool],
+    active_idx: usize,
+) -> Option<(usize, usize)> {
+    let u_idx = pinned_flags.iter().position(|&pinned| !pinned)?;
+    if u_idx + 1 >= pinned_flags.len() {
+        return None;
+    }
+    let new_active = if active_idx == u_idx {
+        pinned_flags.len() - 1
+    } else if u_idx < active_idx {
+        active_idx - 1
+    } else {
+        active_idx
+    };
+    Some((u_idx, new_active))
+}
+
+/// Decide which unpinned workspace indices to evict so at most ONE temporary (unpinned)
+/// workspace remains in the top bar. Returns indices in descending order, never including `active_idx`.
+fn select_unpinned_indices_to_evict(
+    pinned_flags: &[bool],
+    active_idx: usize,
+    keep_idx: Option<usize>,
+) -> Vec<usize> {
+    let unpinned: Vec<usize> = pinned_flags
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pinned)| (!pinned).then_some(i))
+        .collect();
+    if unpinned.len() <= 1 {
+        return Vec::new();
+    }
+    let survivor = keep_idx
+        .filter(|k| unpinned.contains(k))
+        .or_else(|| unpinned.contains(&active_idx).then_some(active_idx))
+        .unwrap_or_else(|| *unpinned.last().unwrap());
+
+    let mut evict: Vec<usize> = unpinned
+        .into_iter()
+        .filter(|&i| i != survivor && i != active_idx)
+        .collect();
+    evict.sort_unstable_by(|a, b| b.cmp(a));
+    evict
+}
+
 fn strip_run_prefix(input: &str) -> Option<&str> {
     let trimmed = input.trim_start();
     trimmed.strip_prefix('$').map(str::trim)
@@ -4460,8 +6605,67 @@ fn is_new_utterance_reset(prev: &str, next: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_voice_segment, is_new_utterance_reset, strip_run_prefix};
+    use super::{
+        append_voice_segment, compute_rightmost_unpinned_move, is_new_utterance_reset,
+        resolve_effective_active_dir, select_unpinned_indices_to_evict, strip_run_prefix,
+    };
     use crate::ai_chat::{ModelEffort, default_models, group_models};
+    use std::path::Path;
+
+    #[::core::prelude::v1::test]
+    fn resolves_active_dir_for_directory_view_vs_file_buffer() {
+        let ws_root = Path::new("/repo/calcit-lang");
+        let subdir = Path::new("/repo/calcit-lang/calcit/src");
+        // Directory View active -> uses Directory View's folder
+        assert_eq!(resolve_effective_active_dir(ws_root, Some(subdir)), subdir);
+        // File buffer active -> always uses Workspace root
+        assert_eq!(resolve_effective_active_dir(ws_root, None), ws_root);
+    }
+
+    #[::core::prelude::v1::test]
+    fn keeps_temp_workspace_at_rightmost_position() {
+        // Already rightmost -> no move
+        assert_eq!(compute_rightmost_unpinned_move(&[true, true, false], 2), None);
+        // Active temp at index 0 moves to index 2, active becomes 2
+        assert_eq!(
+            compute_rightmost_unpinned_move(&[false, true, true], 0),
+            Some((0, 2))
+        );
+        // Inactive temp at index 1 moves to index 2 while active at 2 shifts down to 1
+        assert_eq!(
+            compute_rightmost_unpinned_move(&[true, false, true], 2),
+            Some((1, 1))
+        );
+        // Inactive temp at index 1 moves to index 2 while active at 0 stays 0
+        assert_eq!(
+            compute_rightmost_unpinned_move(&[true, false, true], 0),
+            Some((1, 0))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn scratch_buffer_is_never_markdown() {
+        assert!(!super::is_markdown_tab(None, "untitled"));
+        assert!(super::is_markdown_tab(None, "notes.md"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn enforces_at_most_one_temporary_unpinned_workspace() {
+        // All pinned -> nothing evicted
+        assert!(select_unpinned_indices_to_evict(&[true, true, true], 0, Some(0)).is_empty());
+        // Exactly 1 temporary workspace -> kept
+        assert!(select_unpinned_indices_to_evict(&[true, false, true], 1, Some(1)).is_empty());
+        // Unpinning active workspace (idx 2) evicts older inactive temp workspace (idx 0)
+        assert_eq!(
+            select_unpinned_indices_to_evict(&[false, true, false], 2, Some(2)),
+            vec![0]
+        );
+        // Multiple stale unpinned workspaces collapse down to 1 (descending order for safe remove)
+        assert_eq!(
+            select_unpinned_indices_to_evict(&[false, false, true, false], 3, Some(3)),
+            vec![1, 0]
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn parses_dollar_run_prefix() {
@@ -4482,6 +6686,12 @@ mod tests {
     #[::core::prelude::v1::test]
     fn groups_models_by_base_and_resolves_medium_default() {
         let groups = group_models(&default_models());
+        let helium = groups.first().expect("default Helium group");
+        assert_eq!(helium.base_label, "Gemini Helium");
+        assert_eq!(
+            helium.resolve_id(ModelEffort::Medium),
+            "gemini-helium-medium"
+        );
         let neon = groups
             .iter()
             .find(|g| g.base_label == "Gemini Neon")

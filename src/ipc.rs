@@ -13,6 +13,7 @@ pub enum IpcRequest {
         files: Vec<String>,
         wait: bool,
     },
+    ContextSnapshot,
     WorkspaceInfo,
     ListBuffers,
     BufferInfo {
@@ -54,6 +55,40 @@ pub enum IpcRequest {
     ChatStatus,
     ChatStop,
     ChatClear,
+    DirViewControl {
+        path: Option<String>,
+        mode: Option<String>,
+        query: Option<String>,
+        dotfiles: Option<bool>,
+        clear: bool,
+    },
+    DirViewStatus,
+    DirViewOpen {
+        target: String,
+    },
+    TaskList,
+    TaskRun {
+        command: String,
+        cwd: Option<String>,
+        open_buffer: bool,
+    },
+    TaskLogs {
+        id: u64,
+        tail: Option<usize>,
+    },
+    TaskStop {
+        id: u64,
+    },
+    TaskRestart {
+        id: u64,
+        open_buffer: bool,
+    },
+    TaskOpenBuffer {
+        id: u64,
+    },
+    TaskRemove {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,11 +127,19 @@ pub struct SelectionCoord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferMeta {
+    #[serde(default)]
+    pub ref_id: String,
     pub id: u64,
     pub active: bool,
+    #[serde(default)]
+    pub view_kind: String,
     pub title: String,
     pub path: Option<String>,
     pub dirty: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub protected: bool,
     pub lines: usize,
     pub chars: usize,
     pub bytes: usize,
@@ -122,9 +165,13 @@ pub struct ChatStatusDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSummaryDto {
+    #[serde(default)]
+    pub ref_id: String,
     pub name: String,
     pub root_dir: String,
     pub active: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub open_buffers: usize,
 }
 
@@ -132,8 +179,188 @@ pub struct WorkspaceSummaryDto {
 pub struct WorkspaceInfoDto {
     pub name: String,
     pub root_dir: String,
+    #[serde(default)]
+    pub active_dir: String,
     pub active_buffer: Option<BufferMeta>,
     pub open_buffers: Vec<BufferMeta>,
+    pub workspaces: Vec<WorkspaceSummaryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirViewStatusDto {
+    #[serde(default)]
+    pub ref_id: String,
+    pub tab_id: u64,
+    pub root_dir: String,
+    #[serde(default)]
+    pub active_dir: String,
+    pub mode: String,
+    pub cirru_mode: bool,
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_error: Option<String>,
+    #[serde(default)]
+    pub time_filter: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext_filter: Option<String>,
+    pub dotfiles: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_column_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_path: Option<String>,
+    pub total_files: usize,
+    pub matched_count: usize,
+    pub entries: Vec<crate::dir_query::QueryEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskInfoDto {
+    #[serde(default)]
+    pub ref_id: String,
+    pub id: u64,
+    pub kind: String,
+    pub title: String,
+    pub cwd: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub pid: Option<u32>,
+    pub output_buffer_id: Option<u64>,
+    pub output_bytes: usize,
+    pub output_lines: usize,
+    pub tail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvKeyMetaDto {
+    pub ref_id: String,
+    pub line: usize,
+    pub key: String,
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActiveFeatureStateDto {
+    TextEditor {
+        tab_ref: String,
+        coord_ref: String,
+        title: String,
+        path: Option<String>,
+        dirty: bool,
+        #[serde(default)]
+        temporary: bool,
+        protected: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        linked_task_ref: Option<String>,
+        lines: usize,
+        bytes: usize,
+        cursor: CursorCoord,
+        selection: SelectionCoord,
+    },
+    MarkdownPreview {
+        tab_ref: String,
+        title: String,
+        path: Option<String>,
+        dirty: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        linked_task_ref: Option<String>,
+        outline_open: bool,
+        lines: usize,
+        headings: Vec<String>,
+    },
+    CirruView {
+        tab_ref: String,
+        title: String,
+        path: Option<String>,
+        is_snapshot: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package: Option<String>,
+        open_panels: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        selected_ref: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        selected_expr: Option<String>,
+    },
+    EnvPreview {
+        tab_ref: String,
+        title: String,
+        path: Option<String>,
+        protected: bool,
+        mask_mode: String,
+        entry_count: usize,
+        sensitive_count: usize,
+        keys: Vec<EnvKeyMetaDto>,
+    },
+    DirView(DirViewStatusDto),
+    BinaryView {
+        tab_ref: String,
+        title: String,
+        path: Option<String>,
+        binary_kind: String,
+        sub_tab: String,
+        file_size: u64,
+        magic_summary: String,
+        hex_offset_ref: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dimensions: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codecs: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wasm_sections: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wasm_imports: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wasm_exports: Option<usize>,
+    },
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposerContextDto {
+    pub rail_open: bool,
+    pub mode: String,
+    pub model: String,
+    pub voice_listening: bool,
+    pub draft_non_empty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabSummaryDto {
+    pub ref_id: String,
+    pub id: u64,
+    pub active: bool,
+    pub feature: String,
+    pub title: String,
+    pub path: Option<String>,
+    pub dirty: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    pub protected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_task_ref: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSnapshotDto {
+    pub workspace_ref: String,
+    pub workspace_name: String,
+    pub workspace_root: String,
+    #[serde(default)]
+    pub active_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tab_ref: Option<String>,
+    pub active_feature: String,
+    pub feature_state: ActiveFeatureStateDto,
+    pub composer: ComposerContextDto,
+    pub open_tabs: Vec<TabSummaryDto>,
+    pub tasks: Vec<TaskInfoDto>,
     pub workspaces: Vec<WorkspaceSummaryDto>,
 }
 
@@ -153,6 +380,14 @@ pub enum IpcResponse {
         chat: Option<ChatStatusDto>,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceInfoDto>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dir_view: Option<DirViewStatusDto>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<TaskInfoDto>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tasks: Option<Vec<TaskInfoDto>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<ContextSnapshotDto>,
     },
     Error {
         message: String,
@@ -168,6 +403,10 @@ impl IpcResponse {
             buffers: None,
             chat: None,
             workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
         }
     }
 
@@ -179,6 +418,10 @@ impl IpcResponse {
             buffers: None,
             chat: None,
             workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
         }
     }
 
@@ -190,6 +433,10 @@ impl IpcResponse {
             buffers: None,
             chat: None,
             workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
         }
     }
 
@@ -201,6 +448,10 @@ impl IpcResponse {
             buffers: Some(buffers),
             chat: None,
             workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
         }
     }
 
@@ -212,6 +463,10 @@ impl IpcResponse {
             buffers: None,
             chat: Some(chat),
             workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
         }
     }
 
@@ -223,6 +478,85 @@ impl IpcResponse {
             buffers: None,
             chat: None,
             workspace: Some(workspace),
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: None,
+        }
+    }
+
+    pub fn ok_dir_view(dir_view: DirViewStatusDto) -> Self {
+        Self::Ok {
+            message: None,
+            text: None,
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: None,
+            dir_view: Some(dir_view),
+            task: None,
+            tasks: None,
+            context: None,
+        }
+    }
+
+    pub fn ok_task(task: TaskInfoDto) -> Self {
+        Self::Ok {
+            message: None,
+            text: None,
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: None,
+            dir_view: None,
+            task: Some(task),
+            tasks: None,
+            context: None,
+        }
+    }
+
+    pub fn ok_tasks(tasks: Vec<TaskInfoDto>) -> Self {
+        Self::Ok {
+            message: None,
+            text: None,
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: Some(tasks),
+            context: None,
+        }
+    }
+
+    pub fn ok_task_logs(text: String, task: TaskInfoDto) -> Self {
+        Self::Ok {
+            message: None,
+            text: Some(text),
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: None,
+            dir_view: None,
+            task: Some(task),
+            tasks: None,
+            context: None,
+        }
+    }
+
+    pub fn ok_context(context: ContextSnapshotDto) -> Self {
+        Self::Ok {
+            message: None,
+            text: None,
+            buffer: None,
+            buffers: None,
+            chat: None,
+            workspace: None,
+            dir_view: None,
+            task: None,
+            tasks: None,
+            context: Some(context),
         }
     }
 

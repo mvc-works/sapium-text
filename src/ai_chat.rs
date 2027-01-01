@@ -114,6 +114,22 @@ pub fn group_models(models: &[ModelOption]) -> Vec<ModelGroup> {
 pub fn default_models() -> Vec<ModelOption> {
     vec![
         ModelOption {
+            id: "gemini-helium-medium".into(),
+            label: "Gemini Helium (Medium)".into(),
+        },
+        ModelOption {
+            id: "gemini-helium-low".into(),
+            label: "Gemini Helium (Low)".into(),
+        },
+        ModelOption {
+            id: "gemini-helium-high".into(),
+            label: "Gemini Helium (High)".into(),
+        },
+        ModelOption {
+            id: "gemini-helium-xhigh".into(),
+            label: "Gemini Helium (XHigh)".into(),
+        },
+        ModelOption {
             id: "gemini-4-neon-medium".into(),
             label: "Gemini Neon (Medium)".into(),
         },
@@ -282,13 +298,18 @@ fn parse_models_output(stdout: &str) -> Vec<ModelOption> {
 }
 
 pub struct AgentContext {
+    pub workspace_ref: String,
     pub workspace_name: String,
     pub workspace_root: String,
+    pub active_dir: String,
+    pub active_feature_summary: String,
     pub buffer_coord: String,
     pub active_title: String,
     pub active_file_path: Option<String>,
+    pub active_protected: bool,
     pub selected_text: Option<String>,
     pub open_buffers: Vec<String>,
+    pub active_tasks: Vec<String>,
     pub sapium_exe: String,
 }
 
@@ -299,20 +320,30 @@ pub fn build_agent_prompt(user_prompt: &str, ctx: &AgentContext) -> String {
         .map(|p| format!("Active file path: {p}\n"))
         .unwrap_or_default();
 
-    let selection_block = match ctx.selected_text.as_deref() {
-        Some(sel) if !sel.is_empty() => {
-            const MAX_INLINE: usize = 2000;
-            if sel.len() <= MAX_INLINE {
-                format!("Active selection text:\n```\n{sel}\n```\n")
-            } else {
-                let preview: String = sel.chars().take(1200).collect();
-                format!(
-                    "Active selection text (truncated; run `\"{}\" buf read --selection` for full text):\n```\n{preview}\n...\n```\n",
-                    ctx.sapium_exe
-                )
+    let protected_line = if ctx.active_protected {
+        format!("{}\n", crate::env_view::ENV_PROTECTED_MARKER)
+    } else {
+        String::new()
+    };
+
+    let selection_block = if ctx.active_protected {
+        String::new()
+    } else {
+        match ctx.selected_text.as_deref() {
+            Some(sel) if !sel.is_empty() => {
+                const MAX_INLINE: usize = 2000;
+                if sel.len() <= MAX_INLINE {
+                    format!("Active selection text:\n```\n{sel}\n```\n")
+                } else {
+                    let preview: String = sel.chars().take(1200).collect();
+                    format!(
+                        "Active selection text (truncated; run `\"{}\" buf read --selection` for full text):\n```\n{preview}\n...\n```\n",
+                        ctx.sapium_exe
+                    )
+                }
             }
+            _ => String::new(),
         }
-        _ => String::new(),
     };
 
     let open_list = if ctx.open_buffers.is_empty() {
@@ -324,22 +355,49 @@ pub fn build_agent_prompt(user_prompt: &str, ctx: &AgentContext) -> String {
         )
     };
 
+    let tasks_list = if ctx.active_tasks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Active tasks in this workspace:\n{}\n",
+            ctx.active_tasks.join("\n")
+        )
+    };
+
     format!(
         "You are assisting the user inside Sapium Text (a live GPU text editor).\n\
-         Active workspace: {} ({})\n\
-         Active buffer: {} — {}\n\
+         Active workspace: {} {} ({})\n\
+         Active directory: {}\n\
+         {}\n\
+         Active tab: {} — {}\n\
          {path_line}\
+         {protected_line}\
          {selection_block}\
          {open_list}\
-         Live buffer CLI binary: \"{}\"\n\
-         Scope rule: By default, operate strictly within this active workspace and its active buffer (or open buffers listed above when the user names a file). Do not touch other workspaces unless explicitly requested.\n\
-         Useful CLI commands: `\"{}\" workspace --json`, `\"{}\" buf read [--selection|--lines S:E]`, `\"{}\" buf replace [--selection|--lines S:E]`, `\"{}\" skill`.\n\
+         {tasks_list}\
+         Live CLI binary: \"{}\"\n\
+         Scope rule: By default, operate strictly within this active workspace and its active view/buffer (or open buffers listed above when the user names a file). Do not touch other workspaces unless explicitly requested.\n\
+         Context awareness: Run `\"{}\" context [--json]` (alias `ctx`) anytime to inspect the live active feature state and reference IDs (`ws:N`, `buf:N`, `entry:N`, `def:...`, `env:LINE:KEY`, `task:N`).\n\
+         Directory queries: ALWAYS use single-line structured parenthesized Cirru starting with `filter`, e.g. `\"{}\" dir view --mode recent -q \"filter (type video) (within 1d) (sort mtime desc)\"` or `\"{}\" dir query -q \"filter (ext rs md) (within 7d)\"`. To open an item from the active Directory View by reference ID, run `\"{}\" dir open entry:1`.\n\
+         Delegated tasks: When the user asks to start, observe, restart, or stop a command/server/build so its logs stay visible in Sapium Text, use `\"{}\" task run \"<cmd>\" [--open-buffer]`, `\"{}\" task list`, `\"{}\" task logs <id> [--tail N]`, `\"{}\" task restart <id>`, or `\"{}\" task stop <id>`.\n\
+         Buffer commands (accept `1` or `buf:1`): `\"{}\" buf read [buf:N] [--selection|--lines S:E]`, `\"{}\" buf replace [buf:N] [--selection|--lines S:E]`, `\"{}\" skill`.\n\
          Do not run `buf save` unless the user explicitly asks to save to disk.\n\n\
          User request:\n{user_prompt}",
+        ctx.workspace_ref,
         ctx.workspace_name,
         ctx.workspace_root,
+        ctx.active_dir,
+        ctx.active_feature_summary,
         ctx.active_title,
         ctx.buffer_coord,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
+        ctx.sapium_exe,
         ctx.sapium_exe,
         ctx.sapium_exe,
         ctx.sapium_exe,
