@@ -76,7 +76,7 @@ Always write directory queries in **canonical single-line parenthesized `filter 
 sapium dir query [PATH] -q "filter (ext rs md) (between 2026-12-15 2026-12-31) (size > 1kb) (sort mtime desc) (limit 20)" [--json]
 
 # Open/focus the live GUI Directory View and apply mode & structured Cirru query on screen
-sapium dir view [PATH] [--mode recent|columns|tree] -q "filter (type video) (within 1d) (sort mtime desc)" [--dotfiles true|false] [--clear] [--json]
+sapium dir view [PATH] [--mode recent|columns|tree|git] [--git-parent true|false] -q "filter (type video) (within 1d) (sort mtime desc)" [--dotfiles true|false] [--clear] [--json]
 
 # Inspect the active open Directory View's current query, errors, and numbered entries (entry:1..N)
 sapium dir status [--json]
