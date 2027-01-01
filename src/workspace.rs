@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -359,6 +360,7 @@ pub struct Workspace {
     dir_tree: DirTree,
     expanded_dirs: HashSet<PathBuf>,
     sidebar_open: bool,
+    open_docs_scroll_handle: ScrollHandle,
     quick_open_open: bool,
     quick_open_state: Entity<CommandState>,
     quick_open_query: String,
@@ -388,6 +390,18 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     status_message: Option<SharedString>,
 }
+
+/// Reserved visible slot count in the left sidebar's OPEN buffers section (6 rows total,
+/// including the resident `untitled` temp entry) so opening/closing files does not push or
+/// shift the directory tree vertically.
+const SIDEBAR_OPEN_RESERVED_ROWS: usize = 6;
+const SIDEBAR_OPEN_ROW_HEIGHT_PX: f32 = 26.0;
+const SIDEBAR_OPEN_ROW_GAP_PX: f32 = 2.0;
+const SIDEBAR_OPEN_BOTTOM_PAD_PX: f32 = 6.0;
+const SIDEBAR_OPEN_RESERVED_HEIGHT_PX: f32 = (SIDEBAR_OPEN_RESERVED_ROWS as f32)
+    * SIDEBAR_OPEN_ROW_HEIGHT_PX
+    + ((SIDEBAR_OPEN_RESERVED_ROWS - 1) as f32) * SIDEBAR_OPEN_ROW_GAP_PX
+    + SIDEBAR_OPEN_BOTTOM_PAD_PX;
 
 fn set_textarea_value_cursor_end(
     input: &mut TextareaState,
@@ -560,6 +574,7 @@ impl Workspace {
             dir_tree,
             expanded_dirs: HashSet::new(),
             sidebar_open: !wait_mode,
+            open_docs_scroll_handle: ScrollHandle::new(),
             quick_open_open: false,
             quick_open_state,
             quick_open_query: String::new(),
@@ -1766,6 +1781,7 @@ impl Workspace {
             .position(|t| t.is_dir() && t.path.as_ref() == Some(&canonical))
         {
             self.active_tab = idx;
+            self.scroll_active_doc_into_view();
             if let Some(dv) = self.tabs[idx].dir_viewer.clone() {
                 dv.update(cx, |view, cx| view.refresh(cx));
             }
@@ -1845,6 +1861,7 @@ impl Workspace {
         });
         self.active_tab = self.tabs.len() - 1;
         self.layout = LayoutMode::Buffer;
+        self.scroll_active_doc_into_view();
         cx.notify();
     }
 
@@ -1889,6 +1906,7 @@ impl Workspace {
         });
         self.active_tab = self.tabs.len() - 1;
         self.layout = LayoutMode::Buffer;
+        self.scroll_active_doc_into_view();
         cx.notify();
     }
 
@@ -2049,7 +2067,14 @@ impl Workspace {
         }
     }
 
+    fn scroll_active_doc_into_view(&self) {
+        if self.active_tab < self.tabs.len() {
+            self.open_docs_scroll_handle.scroll_to_item(self.active_tab);
+        }
+    }
+
     fn focus_active_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_active_doc_into_view();
         if self.layout != LayoutMode::Preview
             && let Some(tab) = self.tabs.get(self.active_tab)
         {
@@ -2424,6 +2449,7 @@ impl Workspace {
         self.expanded_dirs = std::mem::take(&mut target.expanded_dirs);
         self.tasks = std::mem::take(&mut target.tasks);
         self.ai_conversation_id = target.ai_conversation_id.take();
+        self.scroll_active_doc_into_view();
 
         if self.dir_tree.nodes.is_empty() {
             self.dir_tree = scan_dir_tree(&next_root, 24, 10);
@@ -4853,8 +4879,11 @@ impl Workspace {
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .font_family("Menlo")
-                    .child(Textarea::new(&self.ai_input)),
+                    .child(
+                        Textarea::new(&self.ai_input).when(is_run_mode, |ta| {
+                            ta.font_family("Menlo").text_size(px(12.0))
+                        }),
+                    ),
             )
             .child(bottom_controls);
 
@@ -5196,18 +5225,25 @@ impl Workspace {
         let muted_fg = theme.muted_foreground;
         let accent = theme.primary;
 
+        let open_label = if self.tabs.len() > SIDEBAR_OPEN_RESERVED_ROWS {
+            format!("OPEN · {}", self.tabs.len())
+        } else {
+            "OPEN".to_string()
+        };
+
         let header = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .flex_shrink_0()
             .px_2p5()
             .py_1p5()
             .child(
                 div()
                     .text_xs()
                     .text_color(muted_fg.opacity(0.55))
-                    .child("OPEN"),
+                    .child(open_label),
             )
             .child(
                 div()
@@ -5249,8 +5285,9 @@ impl Workspace {
 
         let mut list = div()
             .id("open-docs-scroll")
-            .max_h(px(200.0))
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.open_docs_scroll_handle)
             .flex()
             .flex_col()
             .gap_0p5()
@@ -5279,13 +5316,14 @@ impl Workspace {
 
             let row = div()
                 .id(ElementId::Name(format!("doc-item-{}", tab.id).into()))
+                .h(px(SIDEBAR_OPEN_ROW_HEIGHT_PX))
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_1()
                 .px_2()
-                .py_1p5()
                 .rounded_sm()
                 .cursor_pointer()
                 .bg(if is_active {
@@ -5401,6 +5439,15 @@ impl Workspace {
             }
         }
 
+        let open_docs_box = div()
+            .id("open-docs-box")
+            .relative()
+            .w_full()
+            .h(px(SIDEBAR_OPEN_RESERVED_HEIGHT_PX))
+            .flex_shrink_0()
+            .child(list)
+            .vertical_scrollbar(&self.open_docs_scroll_handle);
+
         let active_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
         let root_view_active = self
             .tabs
@@ -5409,6 +5456,7 @@ impl Workspace {
 
         let dir_header = div()
             .id("sidebar-root-dir-row")
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -5556,6 +5604,7 @@ impl Workspace {
         let mut tree_list = div()
             .id("dir-tree-scroll")
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -5753,7 +5802,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(header)
-            .child(list)
+            .child(open_docs_box)
             .child(dir_header)
             .child(tree_list)
             .into_any_element()
@@ -6681,6 +6730,12 @@ mod tests {
         assert_eq!(append_voice_segment("你好", "world"), "你好 world");
         assert!(is_new_utterance_reset("请帮我重构这个模块", "还有"));
         assert!(!is_new_utterance_reset("请帮我重构", "请帮我重构这个模块"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn sidebar_open_reserves_six_exact_file_rows() {
+        assert_eq!(super::SIDEBAR_OPEN_RESERVED_ROWS, 6);
+        assert_eq!(super::SIDEBAR_OPEN_RESERVED_HEIGHT_PX, 172.0);
     }
 
     #[::core::prelude::v1::test]
