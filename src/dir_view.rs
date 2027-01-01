@@ -46,6 +46,464 @@ pub enum DirViewMode {
     Recent,
     Columns,
     Tree,
+    Git,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitStageKind {
+    Conflict,
+    Staged,
+    PartiallyStaged,
+    Unstaged,
+    Untracked,
+}
+
+impl GitStageKind {
+    fn section_title(self) -> &'static str {
+        match self {
+            Self::Conflict => "CONFLICTS",
+            Self::Staged => "STAGED",
+            Self::PartiallyStaged => "STAGED + UNSTAGED",
+            Self::Unstaged => "UNSTAGED",
+            Self::Untracked => "UNTRACKED",
+        }
+    }
+
+    fn short_badge(self) -> &'static str {
+        match self {
+            Self::Conflict => "Conflict",
+            Self::Staged => "Staged",
+            Self::PartiallyStaged => "Staged+Unstaged",
+            Self::Unstaged => "Unstaged",
+            Self::Untracked => "Untracked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitStageFilter {
+    All,
+    Staged,
+    Unstaged,
+    Untracked,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub added: usize,
+    pub deleted: usize,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawPorcelainItem {
+    index_code: char,
+    worktree_code: char,
+    repo_rel_path: String,
+    orig_repo_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitChangeEntry {
+    pub abs_path: PathBuf,
+    /// Path relative to the Git repository root (`--show-toplevel`).
+    pub repo_rel_path: String,
+    /// Path relative to `DirectoryView.root_dir` when inside `root_dir`, or `None` when outside.
+    pub local_rel_path: Option<String>,
+    pub orig_repo_rel_path: Option<String>,
+    pub name: String,
+    pub ext: String,
+    pub type_label: &'static str,
+    pub index_code: char,
+    pub worktree_code: char,
+    pub stage_kind: GitStageKind,
+    pub staged_stat: Option<DiffStat>,
+    pub unstaged_stat: Option<DiffStat>,
+    pub total_added: usize,
+    pub total_deleted: usize,
+    pub is_binary: bool,
+    pub is_deleted: bool,
+    pub size_bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl GitChangeEntry {
+    fn display_path(&self, show_parent: bool) -> &str {
+        if show_parent {
+            &self.repo_rel_path
+        } else {
+            self.local_rel_path.as_deref().unwrap_or(&self.repo_rel_path)
+        }
+    }
+
+    fn code_pair(&self) -> String {
+        match self.stage_kind {
+            GitStageKind::Untracked => "?".to_string(),
+            GitStageKind::Staged => self.index_code.to_string(),
+            GitStageKind::Unstaged => self.worktree_code.to_string(),
+            GitStageKind::PartiallyStaged | GitStageKind::Conflict => {
+                format!("{}{}", self.index_code, self.worktree_code)
+            }
+        }
+    }
+
+    fn action_verb(&self) -> &'static str {
+        let code = match self.stage_kind {
+            GitStageKind::Untracked => '?',
+            GitStageKind::Conflict => 'U',
+            GitStageKind::Staged | GitStageKind::PartiallyStaged => self.index_code,
+            GitStageKind::Unstaged => self.worktree_code,
+        };
+        match code {
+            'M' => "Modified",
+            'A' => "Added",
+            'D' => "Deleted",
+            'R' => "Renamed",
+            'C' => "Copied",
+            'T' => "TypeChanged",
+            '?' => "Untracked",
+            'U' => "Conflicted",
+            _ => "Changed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GitRepoStatus {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    /// True when `DirectoryView.root_dir` is a subdirectory inside a parent Git repository.
+    pub has_parent_repo: bool,
+    pub entries: Vec<GitChangeEntry>,
+}
+
+pub fn classify_git_stage(x: char, y: char) -> GitStageKind {
+    if matches!(
+        (x, y),
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+    ) {
+        return GitStageKind::Conflict;
+    }
+    if x == '?' && y == '?' {
+        return GitStageKind::Untracked;
+    }
+    match (x != ' ', y != ' ') {
+        (true, true) => GitStageKind::PartiallyStaged,
+        (true, false) => GitStageKind::Staged,
+        (false, true) => GitStageKind::Unstaged,
+        (false, false) => GitStageKind::Unstaged,
+    }
+}
+
+fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<RawPorcelainItem> {
+    let mut out = Vec::new();
+    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        i += 1;
+        if tok.len() < 4 || tok[2] != b' ' {
+            continue;
+        }
+        let x = tok[0] as char;
+        let y = tok[1] as char;
+        if x == '!' && y == '!' {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&tok[3..]).to_string();
+        let orig = if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i < tokens.len() {
+            let orig_tok = tokens[i];
+            i += 1;
+            if orig_tok.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(orig_tok).to_string())
+            }
+        } else {
+            None
+        };
+        out.push(RawPorcelainItem {
+            index_code: x,
+            worktree_code: y,
+            repo_rel_path: path,
+            orig_repo_rel_path: orig,
+        });
+    }
+    out
+}
+
+fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, DiffStat> {
+    let mut map = HashMap::new();
+    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        i += 1;
+        if tok.is_empty() {
+            continue;
+        }
+        let Ok(s) = std::str::from_utf8(tok) else {
+            continue;
+        };
+        let mut parts = s.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path_part)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let stat = if add_s == "-" || del_s == "-" {
+            DiffStat {
+                added: 0,
+                deleted: 0,
+                is_binary: true,
+            }
+        } else {
+            DiffStat {
+                added: add_s.parse::<usize>().unwrap_or(0),
+                deleted: del_s.parse::<usize>().unwrap_or(0),
+                is_binary: false,
+            }
+        };
+        let path = if path_part.is_empty() {
+            // Rename/copy format in `git diff --numstat -z`: "<add>\t<del>\t\0<old>\0<new>\0"
+            if i + 1 < tokens.len() {
+                let new_tok = tokens[i + 1];
+                i += 2;
+                String::from_utf8_lossy(new_tok).to_string()
+            } else {
+                continue;
+            }
+        } else {
+            path_part.to_string()
+        };
+        if !path.is_empty() {
+            map.insert(path, stat);
+        }
+    }
+    map
+}
+
+fn inspect_untracked_file_stat(path: &Path, size_bytes: u64) -> DiffStat {
+    const MAX_LINE_SCAN_BYTES: u64 = 512 * 1024;
+    if size_bytes == 0 {
+        return DiffStat::default();
+    }
+    if size_bytes > MAX_LINE_SCAN_BYTES {
+        let is_bin = probe_binary_file(path).is_some();
+        return DiffStat {
+            added: 0,
+            deleted: 0,
+            is_binary: is_bin,
+        };
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return DiffStat::default();
+    };
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        return DiffStat {
+            added: 0,
+            deleted: 0,
+            is_binary: true,
+        };
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let lines = text.lines().count();
+            DiffStat {
+                added: lines,
+                deleted: 0,
+                is_binary: false,
+            }
+        }
+        Err(_) => DiffStat {
+            added: 0,
+            deleted: 0,
+            is_binary: true,
+        },
+    }
+}
+
+/// Probe Git status for `view_root`.
+/// - Returns `None` if `view_root` is NOT inside a Git repository (child `.git` repos are ignored).
+/// - When `view_root` is a subdirectory of a parent Git repository, sets `has_parent_repo = true`
+///   and populates `local_rel_path` only for files residing inside `view_root`.
+pub fn probe_git_repo_status(view_root: &Path) -> Option<GitRepoStatus> {
+    let canon_view = fs::canonicalize(view_root).unwrap_or_else(|_| view_root.to_path_buf());
+    let top_out = Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(&canon_view)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !top_out.status.success() {
+        return None;
+    }
+    let top_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if top_str.is_empty() {
+        return None;
+    }
+    let repo_root = fs::canonicalize(Path::new(&top_str)).unwrap_or_else(|_| PathBuf::from(&top_str));
+    let has_parent_repo = canon_view != repo_root && canon_view.starts_with(&repo_root);
+
+    let branch = Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(&repo_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .args(["--no-optional-locks", "-C"])
+                .arg(&repo_root)
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    let status_out = Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(&repo_root)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+
+    let raw_items = parse_porcelain_v1_z(&status_out.stdout);
+
+    let staged_stats = Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(&repo_root)
+        .args(["diff", "--cached", "--numstat", "-z"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_numstat_z(&o.stdout))
+        .unwrap_or_default();
+
+    let unstaged_stats = Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(&repo_root)
+        .args(["diff", "--numstat", "-z"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_numstat_z(&o.stdout))
+        .unwrap_or_default();
+
+    let mut entries = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let abs_path = repo_root.join(&raw.repo_rel_path);
+        let local_rel_path = if !has_parent_repo {
+            Some(raw.repo_rel_path.clone())
+        } else {
+            abs_path
+                .strip_prefix(&canon_view)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
+        let stage_kind = classify_git_stage(raw.index_code, raw.worktree_code);
+        let is_deleted = raw.worktree_code == 'D'
+            || (raw.index_code == 'D' && raw.worktree_code == ' ');
+
+        let meta = fs::metadata(&abs_path).ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.and_then(|m| m.modified().ok());
+
+        let staged_stat = staged_stats.get(&raw.repo_rel_path).copied();
+        let unstaged_stat = if stage_kind == GitStageKind::Untracked {
+            Some(inspect_untracked_file_stat(&abs_path, size_bytes))
+        } else {
+            unstaged_stats.get(&raw.repo_rel_path).copied()
+        };
+
+        let total_added = staged_stat.map(|s| s.added).unwrap_or(0)
+            + unstaged_stat.map(|s| s.added).unwrap_or(0);
+        let total_deleted = staged_stat.map(|s| s.deleted).unwrap_or(0)
+            + unstaged_stat.map(|s| s.deleted).unwrap_or(0);
+        let is_binary = staged_stat.is_some_and(|s| s.is_binary)
+            || unstaged_stat.is_some_and(|s| s.is_binary);
+
+        let name = abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&raw.repo_rel_path)
+            .to_string();
+        let (ext, type_label) = classify_file_ext(Some(&abs_path), &name);
+
+        entries.push(GitChangeEntry {
+            abs_path,
+            repo_rel_path: raw.repo_rel_path,
+            local_rel_path,
+            orig_repo_rel_path: raw.orig_repo_rel_path,
+            name,
+            ext,
+            type_label,
+            index_code: raw.index_code,
+            worktree_code: raw.worktree_code,
+            stage_kind,
+            staged_stat,
+            unstaged_stat,
+            total_added,
+            total_deleted,
+            is_binary,
+            is_deleted,
+            size_bytes,
+            modified,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        a.stage_kind
+            .cmp(&b.stage_kind)
+            .then_with(|| a.repo_rel_path.cmp(&b.repo_rel_path))
+    });
+
+    Some(GitRepoStatus {
+        repo_root,
+        branch,
+        has_parent_repo,
+        entries,
+    })
+}
+
+/// Split a 5-segment diff proportion bar into (green_added, red_deleted, neutral_rest).
+fn diff_bar_segments(added: usize, deleted: usize) -> (usize, usize, usize) {
+    const SLOTS: usize = 5;
+    let total = added + deleted;
+    if total == 0 {
+        return (0, 0, SLOTS);
+    }
+    let active = if total <= 2 {
+        1
+    } else if total <= 10 {
+        2
+    } else if total <= 40 {
+        3
+    } else if total <= 150 {
+        4
+    } else {
+        SLOTS
+    };
+    let mut green = ((added as f64 / total as f64) * active as f64).round() as usize;
+    if added > 0 && green == 0 {
+        green = 1;
+    }
+    if deleted > 0 && green == active && active > 1 {
+        green = active - 1;
+    }
+    let red = active.saturating_sub(green);
+    let neutral = SLOTS.saturating_sub(green + red);
+    (green, red, neutral)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,6 +1031,9 @@ pub struct DirectoryView {
     inspector_file: Option<ColumnFilePreview>,
     expanded_tree_dirs: HashSet<PathBuf>,
     selected_tree_dir: Option<PathBuf>,
+    git_status: Option<GitRepoStatus>,
+    show_parent_git_changes: bool,
+    git_stage_filter: GitStageFilter,
     rename_target: Option<PathBuf>,
     rename_input: Entity<InputState>,
     _subs: Vec<Subscription>,
@@ -649,6 +1110,7 @@ impl DirectoryView {
             });
 
         let flat_files = scan_recursive_files(&root_dir, false, MAX_RECURSIVE_FILES);
+        let git_status = probe_git_repo_status(&root_dir);
         let mut expanded_tree_dirs = HashSet::new();
         for item in read_dir_sorted(&root_dir, false) {
             if item.is_dir {
@@ -671,6 +1133,9 @@ impl DirectoryView {
             inspector_file: None,
             expanded_tree_dirs,
             selected_tree_dir: None,
+            git_status,
+            show_parent_git_changes: false,
+            git_stage_filter: GitStageFilter::All,
             rename_target: None,
             rename_input,
             _subs: vec![filter_sub, rename_sub],
@@ -680,6 +1145,10 @@ impl DirectoryView {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.flat_files =
             scan_recursive_files(&self.root_dir, self.show_dotfiles, MAX_RECURSIVE_FILES);
+        self.git_status = probe_git_repo_status(&self.root_dir);
+        if self.git_status.is_none() && self.mode == DirViewMode::Git {
+            self.mode = DirViewMode::Recent;
+        }
         // Prune any column dirs or inspector target that no longer exist.
         self.column_dirs.retain(|d| d.is_dir());
         if self.column_dirs.is_empty() {
@@ -699,6 +1168,102 @@ impl DirectoryView {
         cx.notify();
     }
 
+    pub fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.git_status = probe_git_repo_status(&self.root_dir);
+        if self.git_status.is_none() && self.mode == DirViewMode::Git {
+            self.mode = DirViewMode::Recent;
+        }
+        cx.notify();
+    }
+
+    pub fn has_git_repo(&self) -> bool {
+        self.git_status.is_some()
+    }
+
+    pub fn set_show_parent_git_changes(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_parent_git_changes != show {
+            self.show_parent_git_changes = show;
+            cx.notify();
+        }
+    }
+
+    fn scoped_git_entries(&self) -> Vec<&GitChangeEntry> {
+        let Some(git) = &self.git_status else {
+            return Vec::new();
+        };
+        git.entries
+            .iter()
+            .filter(|e| self.show_parent_git_changes || e.local_rel_path.is_some())
+            .collect()
+    }
+
+    fn filtered_git_entries(&self, now: SystemTime) -> Vec<&GitChangeEntry> {
+        let scoped = self.scoped_git_entries();
+        let cirru_parsed = self.effective_cirru_query();
+        let plain_query = if cirru_parsed.is_none() {
+            self.filter_query.trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        scoped
+            .into_iter()
+            .filter(|e| {
+                match self.git_stage_filter {
+                    GitStageFilter::All => {}
+                    GitStageFilter::Staged => {
+                        if !matches!(
+                            e.stage_kind,
+                            GitStageKind::Staged | GitStageKind::PartiallyStaged
+                        ) {
+                            return false;
+                        }
+                    }
+                    GitStageFilter::Unstaged => {
+                        if !matches!(
+                            e.stage_kind,
+                            GitStageKind::Unstaged | GitStageKind::PartiallyStaged
+                        ) {
+                            return false;
+                        }
+                    }
+                    GitStageFilter::Untracked => {
+                        if e.stage_kind != GitStageKind::Untracked {
+                            return false;
+                        }
+                    }
+                    GitStageFilter::Conflict => {
+                        if e.stage_kind != GitStageKind::Conflict {
+                            return false;
+                        }
+                    }
+                }
+                let disp = e.display_path(self.show_parent_git_changes);
+                if let Some(Ok(ref cq)) = cirru_parsed {
+                    let eval = EvalEntry {
+                        rel_path: disp,
+                        name: &e.name,
+                        is_dir: false,
+                        ext: &e.ext,
+                        type_label: e.type_label,
+                        depth: disp.matches('/').count(),
+                        size_bytes: e.size_bytes,
+                        modified: e.modified,
+                    };
+                    if !evaluate_pred(&cq.pred, &eval, now) {
+                        return false;
+                    }
+                } else if !plain_query.is_empty()
+                    && !disp.to_ascii_lowercase().contains(&plain_query)
+                    && !e.stage_kind.short_badge().to_ascii_lowercase().contains(&plain_query)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
     pub fn active_directory(&self) -> PathBuf {
         match self.mode {
             DirViewMode::Columns => self
@@ -711,7 +1276,7 @@ impl DirectoryView {
                 .clone()
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| self.root_dir.clone()),
-            DirViewMode::Recent => self.root_dir.clone(),
+            DirViewMode::Recent | DirViewMode::Git => self.root_dir.clone(),
         }
     }
 
@@ -1040,11 +1605,15 @@ impl DirectoryView {
             DirViewMode::Recent => "recent",
             DirViewMode::Columns => "columns",
             DirViewMode::Tree => "tree",
+            DirViewMode::Git => "git",
         };
         let total = self.flat_files.len();
         if self.mode == DirViewMode::Recent {
             let matched = self.filtered_recent_files(now).len();
             format!("dir:{mode_str} ({matched}/{total})")
+        } else if self.mode == DirViewMode::Git {
+            let visible = self.filtered_git_entries(now).len();
+            format!("dir:git ({visible} uncommitted)")
         } else {
             format!("dir:{mode_str} ({total})")
         }
@@ -1208,6 +1777,42 @@ impl DirectoryView {
                     .collect();
                 (total, entries)
             }
+            DirViewMode::Git => {
+                let rows = self.filtered_git_entries(now);
+                let total = rows.len();
+                let take_n = limit.unwrap_or(total);
+                let entries = rows
+                    .into_iter()
+                    .take(take_n)
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let rel_path = e.display_path(self.show_parent_git_changes).to_string();
+                        let depth = rel_path.matches('/').count();
+                        let modified_unix = e
+                            .modified
+                            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs());
+                        QueryEntryDto {
+                            ref_id: format!("entry:{}", i + 1),
+                            abs_path: e.abs_path.display().to_string(),
+                            rel_path,
+                            name: e.name.clone(),
+                            is_dir: false,
+                            ext: e.ext.clone(),
+                            type_label: format!(
+                                "{} · {}",
+                                e.stage_kind.short_badge(),
+                                e.action_verb()
+                            ),
+                            depth,
+                            size_bytes: e.size_bytes,
+                            modified_unix,
+                            modified_local: format_local_datetime(e.modified, tz),
+                        }
+                    })
+                    .collect();
+                (total, entries)
+            }
         }
     }
 
@@ -1229,7 +1834,7 @@ impl DirectoryView {
                     .cloned()
                     .or_else(|| self.column_dirs.last().cloned()),
                 DirViewMode::Tree => self.selected_tree_dir.clone(),
-                DirViewMode::Recent => None,
+                DirViewMode::Recent | DirViewMode::Git => None,
             };
             if let Some(path) = p
                 && path.exists()
@@ -1291,6 +1896,7 @@ impl DirectoryView {
             DirViewMode::Recent => "recent",
             DirViewMode::Columns => "columns",
             DirViewMode::Tree => "tree",
+            DirViewMode::Git => "git",
         };
         let time_filter = match self.time_filter {
             TimeFilter::All => "all",
@@ -1311,7 +1917,7 @@ impl DirectoryView {
         let selected_path_buf = match self.mode {
             DirViewMode::Columns => self.selected_in_col.last().cloned(),
             DirViewMode::Tree => self.selected_tree_dir.clone(),
-            DirViewMode::Recent => None,
+            DirViewMode::Recent | DirViewMode::Git => None,
         };
         let selected_path = selected_path_buf.as_ref().map(|p| p.display().to_string());
         let selected_ref = selected_path.as_deref().and_then(|sp| {
@@ -1320,6 +1926,7 @@ impl DirectoryView {
                 .find(|e| e.abs_path == sp)
                 .map(|e| e.ref_id.clone())
         });
+        let git_uncommitted_count = self.scoped_git_entries().len();
 
         DirViewStatusDto {
             ref_id: format!("buf:{tab_id}"),
@@ -1339,6 +1946,15 @@ impl DirectoryView {
             selected_path,
             total_files: self.flat_files.len(),
             matched_count,
+            has_git: self.git_status.is_some(),
+            git_branch: self.git_status.as_ref().map(|g| g.branch.clone()),
+            git_repo_root: self
+                .git_status
+                .as_ref()
+                .map(|g| g.repo_root.display().to_string()),
+            git_has_parent_repo: self.git_status.as_ref().is_some_and(|g| g.has_parent_repo),
+            git_show_parent: self.show_parent_git_changes,
+            git_uncommitted_count,
             entries,
         }
     }
@@ -1483,11 +2099,11 @@ impl DirectoryView {
             .text_color(muted_fg)
             .child(div().w(px(28.0)).flex_shrink_0().text_right().child("#"))
             .child(div().flex_1().min_w_0().child("FILE"))
-            .child(div().w(px(136.0)).flex_shrink_0().child("TYPE"))
-            .child(div().w(px(76.0)).flex_shrink_0().text_right().child("SIZE"))
+            .child(div().w(px(120.0)).flex_shrink_0().child("TYPE"))
+            .child(div().w(px(70.0)).flex_shrink_0().text_right().child("SIZE"))
             .child(
                 div()
-                    .w(px(88.0))
+                    .w(px(76.0))
                     .flex_shrink_0()
                     .text_right()
                     .child("MODIFIED"),
@@ -1554,17 +2170,26 @@ impl DirectoryView {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_2()
                                 .child(
-                                    Icon::new(IconName::FileText)
-                                        .size(px(12.0))
-                                        .text_color(muted_fg.opacity(0.75)),
+                                    div()
+                                        .mr_2()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(12.0))
+                                                .text_color(muted_fg.opacity(0.75)),
+                                        ),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
@@ -1573,18 +2198,29 @@ impl DirectoryView {
                                 .when(!entry.parent_rel.is_empty(), |el| {
                                     el.child(
                                         div()
-                                            .font_family("Menlo")
-                                            .text_size(px(11.0))
-                                            .text_color(muted_fg.opacity(0.65))
-                                            .truncate()
-                                            .child(entry.parent_rel.clone()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .pl_2()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(11.0))
+                                                    .text_color(muted_fg.opacity(0.65))
+                                                    .child(entry.parent_rel.clone()),
+                                            ),
                                     )
                                 }),
                         )
                         .child(
                             div()
-                                .w(px(136.0))
+                                .w(px(120.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1598,10 +2234,12 @@ impl DirectoryView {
                                         .font_family("Menlo")
                                         .text_size(px(10.5))
                                         .text_color(fg.opacity(0.85))
+                                        .flex_shrink_0()
                                         .child(ext_badge),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(muted_fg.opacity(0.8))
                                         .truncate()
@@ -1610,7 +2248,7 @@ impl DirectoryView {
                         )
                         .child(
                             div()
-                                .w(px(76.0))
+                                .w(px(70.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family("Menlo")
@@ -1620,7 +2258,7 @@ impl DirectoryView {
                         )
                         .child(
                             div()
-                                .w(px(88.0))
+                                .w(px(76.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family("Menlo")
@@ -1905,10 +2543,13 @@ impl DirectoryView {
                                     .gap_0p5()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis_middle()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(fg)
-                                            .truncate()
                                             .child(info.name.clone()),
                                     )
                                     .child(
@@ -2110,6 +2751,7 @@ impl DirectoryView {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2117,6 +2759,7 @@ impl DirectoryView {
                                 .child(
                                     div()
                                         .w(px(12.0))
+                                        .flex_shrink_0()
                                         .text_size(px(10.0))
                                         .text_color(muted_fg.opacity(0.65))
                                         .child(if is_dir {
@@ -2126,24 +2769,30 @@ impl DirectoryView {
                                         }),
                                 )
                                 .child(
-                                    Icon::new(if is_dir {
-                                        IconName::Folder
-                                    } else {
-                                        IconName::FileText
-                                    })
-                                    .size(px(12.0))
-                                    .text_color(muted_fg.opacity(0.75)),
+                                    div().flex_shrink_0().child(
+                                        Icon::new(if is_dir {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FileText
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(muted_fg.opacity(0.75)),
+                                    ),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
                                         .text_xs()
                                         .text_color(if is_dir { fg } else { fg.opacity(0.9) })
-                                        .truncate()
                                         .child(row.item.name.clone()),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2187,6 +2836,717 @@ impl DirectoryView {
 
         list.into_any_element()
     }
+
+    fn render_git_view(&self, now: SystemTime, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let muted = theme.muted;
+        let secondary = theme.secondary;
+        let tab_bar = theme.tab_bar;
+        let accent = theme.primary;
+        let danger = theme.danger;
+
+        let Some(git) = &self.git_status else {
+            return div()
+                .flex_1()
+                .px_4()
+                .py_8()
+                .text_xs()
+                .text_color(muted_fg)
+                .child("Not a Git repository.")
+                .into_any_element();
+        };
+
+        let green = hsla(152.0 / 360.0, 0.68, 0.50, 1.0);
+        let amber = hsla(36.0 / 360.0, 0.88, 0.56, 1.0);
+        let sky = hsla(204.0 / 360.0, 0.72, 0.58, 1.0);
+
+        let scoped_all = self.scoped_git_entries();
+        let filtered = self.filtered_git_entries(now);
+
+        let count_staged = scoped_all
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.stage_kind,
+                    GitStageKind::Staged | GitStageKind::PartiallyStaged
+                )
+            })
+            .count();
+        let count_unstaged = scoped_all
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.stage_kind,
+                    GitStageKind::Unstaged | GitStageKind::PartiallyStaged
+                )
+            })
+            .count();
+        let count_untracked = scoped_all
+            .iter()
+            .filter(|e| e.stage_kind == GitStageKind::Untracked)
+            .count();
+        let count_conflicts = scoped_all
+            .iter()
+            .filter(|e| e.stage_kind == GitStageKind::Conflict)
+            .count();
+
+        let sum_added: usize = filtered.iter().map(|e| e.total_added).sum();
+        let sum_deleted: usize = filtered.iter().map(|e| e.total_deleted).sum();
+
+        let parent_extra_count = git
+            .entries
+            .iter()
+            .filter(|e| e.local_rel_path.is_none())
+            .count();
+
+        let stage_pill = |id: &'static str,
+                          label: String,
+                          filter: GitStageFilter,
+                          dot_color: Option<Hsla>,
+                          active: bool,
+                          cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(if active {
+                    accent.opacity(0.55)
+                } else {
+                    border.opacity(0.55)
+                })
+                .bg(if active {
+                    accent.opacity(0.14)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if active { fg } else { muted_fg })
+                .hover(move |s| s.bg(muted.opacity(0.4)).text_color(fg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.git_stage_filter = filter;
+                    cx.notify();
+                }))
+                .when_some(dot_color, |el, col| {
+                    el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(col))
+                })
+                .child(label)
+        };
+
+        let summary_bar = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_1p5()
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .bg(tab_bar.opacity(0.45))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(secondary)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(fg)
+                            .child(format!("⎇ {}", git.branch)),
+                    )
+                    .when(sum_added > 0 || sum_deleted > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .child(div().text_color(green).child(format!("+{sum_added}")))
+                                .child(div().text_color(danger).child(format!("-{sum_deleted}"))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(stage_pill(
+                        "git-filter-all",
+                        format!("All ({})", scoped_all.len()),
+                        GitStageFilter::All,
+                        None,
+                        self.git_stage_filter == GitStageFilter::All,
+                        cx,
+                    ))
+                    .child(stage_pill(
+                        "git-filter-staged",
+                        format!("Staged ({count_staged})"),
+                        GitStageFilter::Staged,
+                        Some(green),
+                        self.git_stage_filter == GitStageFilter::Staged,
+                        cx,
+                    ))
+                    .child(stage_pill(
+                        "git-filter-unstaged",
+                        format!("Unstaged ({count_unstaged})"),
+                        GitStageFilter::Unstaged,
+                        Some(amber),
+                        self.git_stage_filter == GitStageFilter::Unstaged,
+                        cx,
+                    ))
+                    .child(stage_pill(
+                        "git-filter-untracked",
+                        format!("Untracked ({count_untracked})"),
+                        GitStageFilter::Untracked,
+                        Some(sky),
+                        self.git_stage_filter == GitStageFilter::Untracked,
+                        cx,
+                    ))
+                    .when(count_conflicts > 0, |el| {
+                        el.child(stage_pill(
+                            "git-filter-conflict",
+                            format!("Conflicts ({count_conflicts})"),
+                            GitStageFilter::Conflict,
+                            Some(danger),
+                            self.git_stage_filter == GitStageFilter::Conflict,
+                            cx,
+                        ))
+                    }),
+            );
+
+        let table_header = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_1()
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .bg(tab_bar.opacity(0.35))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(muted_fg.opacity(0.7))
+            .child(div().w(px(28.0)).flex_shrink_0().text_right().child("#"))
+            .child(div().flex_1().min_w_0().child("FILE"))
+            .child(div().w(px(164.0)).flex_shrink_0().child("STATUS"))
+            .child(
+                div()
+                    .w(px(156.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child("CHANGES"),
+            );
+
+        let weak = cx.entity().downgrade();
+        let mut list = div()
+            .id("git-changes-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+
+        if filtered.is_empty() {
+            let clean_msg = if scoped_all.is_empty() {
+                format!(
+                    "Working tree clean in {}",
+                    short_dir_label(&self.root_dir)
+                )
+            } else {
+                "No uncommitted files match the current filter.".to_string()
+            };
+            list = list.child(
+                div()
+                    .px_4()
+                    .py_8()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(clean_msg)
+                    .when(
+                        git.has_parent_repo
+                            && !self.show_parent_git_changes
+                            && parent_extra_count > 0,
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_color(muted_fg.opacity(0.75))
+                                    .child(format!(
+                                        "{parent_extra_count} uncommitted file(s) exist in parent repository ({}). Use the toggle below to view them.",
+                                        dir_basename(&git.repo_root)
+                                    )),
+                            )
+                        },
+                    ),
+            );
+        } else {
+            let mut last_stage: Option<GitStageKind> = None;
+            for (idx, entry) in filtered.iter().enumerate() {
+                if self.git_stage_filter == GitStageFilter::All
+                    && last_stage != Some(entry.stage_kind)
+                {
+                    last_stage = Some(entry.stage_kind);
+                    let group_count = filtered
+                        .iter()
+                        .filter(|e| e.stage_kind == entry.stage_kind)
+                        .count();
+                    let section_color = match entry.stage_kind {
+                        GitStageKind::Conflict => danger,
+                        GitStageKind::Staged => green,
+                        GitStageKind::PartiallyStaged => amber,
+                        GitStageKind::Unstaged => amber,
+                        GitStageKind::Untracked => sky,
+                    };
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_4()
+                            .py_1()
+                            .bg(tab_bar.opacity(0.45))
+                            .border_b_1()
+                            .border_color(border.opacity(0.45))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(section_color),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted_fg.opacity(0.85))
+                                    .child(format!(
+                                        "{} · {group_count}",
+                                        entry.stage_kind.section_title()
+                                    )),
+                            ),
+                    );
+                }
+
+                let entry_num = idx + 1;
+                let disp_path = entry.display_path(self.show_parent_git_changes).to_string();
+                let (dir_prefix, file_name) = match disp_path.rsplit_once('/') {
+                    Some((d, f)) => (format!("{d}/"), f.to_string()),
+                    None => (String::new(), disp_path.clone()),
+                };
+                let is_outside_current = entry.local_rel_path.is_none();
+
+                let (badge_bg, badge_fg) = match entry.stage_kind {
+                    GitStageKind::Conflict => (danger.opacity(0.18), danger),
+                    GitStageKind::Staged => (green.opacity(0.16), green),
+                    GitStageKind::PartiallyStaged => (amber.opacity(0.18), amber),
+                    GitStageKind::Unstaged => (amber.opacity(0.15), amber),
+                    GitStageKind::Untracked => (sky.opacity(0.15), sky),
+                };
+
+                let status_badge_label = format!(
+                    "{} · {}",
+                    entry.stage_kind.short_badge(),
+                    entry.code_pair()
+                );
+
+                let tip = {
+                    let mut parts = vec![format!(
+                        "entry:{entry_num} · {} ({})",
+                        entry.abs_path.display(),
+                        entry.action_verb()
+                    )];
+                    if let Some(s) = entry.staged_stat {
+                        if s.is_binary {
+                            parts.push("Staged: binary".to_string());
+                        } else {
+                            parts.push(format!("Staged: +{} -{}", s.added, s.deleted));
+                        }
+                    }
+                    if let Some(u) = entry.unstaged_stat {
+                        if entry.stage_kind == GitStageKind::Untracked {
+                            if u.is_binary {
+                                parts.push(format!(
+                                    "Untracked binary ({})",
+                                    format_file_size(entry.size_bytes)
+                                ));
+                            } else {
+                                parts.push(format!(
+                                    "Untracked: +{} lines ({})",
+                                    u.added,
+                                    format_file_size(entry.size_bytes)
+                                ));
+                            }
+                        } else if u.is_binary {
+                            parts.push("Unstaged: binary".to_string());
+                        } else {
+                            parts.push(format!("Unstaged: +{} -{}", u.added, u.deleted));
+                        }
+                    }
+                    parts.join("  |  ")
+                };
+
+                let (g_bars, r_bars, n_bars) =
+                    diff_bar_segments(entry.total_added, entry.total_deleted);
+
+                let mut diff_bar = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.5))
+                    .flex_shrink_0();
+                for _ in 0..g_bars {
+                    diff_bar = diff_bar.child(div().w(px(5.0)).h(px(6.0)).rounded(px(1.0)).bg(green));
+                }
+                for _ in 0..r_bars {
+                    diff_bar = diff_bar.child(div().w(px(5.0)).h(px(6.0)).rounded(px(1.0)).bg(danger));
+                }
+                for _ in 0..n_bars {
+                    diff_bar = diff_bar.child(
+                        div()
+                            .w(px(5.0))
+                            .h(px(6.0))
+                            .rounded(px(1.0))
+                            .bg(muted_fg.opacity(0.22)),
+                    );
+                }
+
+                let changes_cell = if entry.is_binary {
+                    div()
+                        .w(px(156.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(muted_fg)
+                        .child(format!("bin · {}", format_file_size(entry.size_bytes)))
+                } else if entry.total_added == 0 && entry.total_deleted == 0 {
+                    let fallback = if entry.is_deleted {
+                        "deleted".to_string()
+                    } else if entry.size_bytes > 0 {
+                        format_file_size(entry.size_bytes)
+                    } else {
+                        "—".to_string()
+                    };
+                    div()
+                        .w(px(156.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(muted_fg.opacity(0.7))
+                        .child(fallback)
+                } else {
+                    div()
+                        .w(px(156.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .when(entry.total_added > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(green)
+                                            .child(format!("+{}", entry.total_added)),
+                                    )
+                                })
+                                .when(entry.total_deleted > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(danger)
+                                            .child(format!("-{}", entry.total_deleted)),
+                                    )
+                                }),
+                        )
+                        .child(diff_bar)
+                };
+
+                let openable = !entry.is_deleted && entry.abs_path.is_file();
+                let path_click = entry.abs_path.clone();
+                let orig_label = entry.orig_repo_rel_path.clone();
+
+                let row = div()
+                    .id(ElementId::Name(format!("git-row-{idx}").into()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(border.opacity(0.35))
+                    .when(openable, |el| el.cursor_pointer())
+                    .hover(move |s| s.bg(muted.opacity(0.3)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(openable, |el| {
+                        el.on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DirViewEvent::OpenFile(path_click.clone()));
+                        }))
+                    })
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .flex_shrink_0()
+                            .text_right()
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(muted_fg.opacity(0.55))
+                            .child(format!("{entry_num}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .mr_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::FileText)
+                                            .size(px(12.0))
+                                            .text_color(if entry.is_deleted {
+                                                danger.opacity(0.65)
+                                            } else {
+                                                muted_fg.opacity(0.75)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if entry.is_deleted {
+                                        muted_fg.opacity(0.65)
+                                    } else {
+                                        fg
+                                    })
+                                    .child(file_name),
+                            )
+                            .when(!dir_prefix.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .pl_2()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.0))
+                                                .text_color(muted_fg.opacity(0.65))
+                                                .child(dir_prefix),
+                                        ),
+                                )
+                            })
+                            .when_some(orig_label, |el, orig| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_1()
+                                        .min_w_0()
+                                        .pl_1p5()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .text_color(muted_fg.opacity(0.6))
+                                        .truncate()
+                                        .child(format!("← {orig}")),
+                                )
+                            })
+                            .when(is_outside_current, |el| {
+                                el.child(
+                                    div()
+                                        .ml_1p5()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(secondary)
+                                        .font_family("Menlo")
+                                        .text_size(px(9.5))
+                                        .text_color(muted_fg)
+                                        .flex_shrink_0()
+                                        .child("parent"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(164.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(badge_bg)
+                                    .font_family("Menlo")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(badge_fg)
+                                    .child(status_badge_label),
+                            ),
+                    )
+                    .child(changes_cell);
+
+                if entry.abs_path.exists() {
+                    let menu_fn =
+                        self.build_context_menu(entry.abs_path.clone(), false, weak.clone());
+                    list = list.child(row.context_menu(menu_fn));
+                } else {
+                    list = list.child(row);
+                }
+            }
+        }
+
+        let parent_footer = if git.has_parent_repo {
+            let repo_label = short_dir_label(&git.repo_root);
+            let show_parent = self.show_parent_git_changes;
+            let toggle_text = if show_parent {
+                "✓ Showing parent directory changes".to_string()
+            } else if parent_extra_count > 0 {
+                format!("Show parent directory changes (+{parent_extra_count})")
+            } else {
+                "Show parent directory changes".to_string()
+            };
+            Some(
+                div()
+                    .id("dir-git-parent-bar")
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(border.opacity(0.75))
+                    .bg(tab_bar.opacity(0.65))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.0))
+                                    .truncate()
+                                    .child(format!("Git root: {repo_label}")),
+                            )
+                            .when(!show_parent, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(muted_fg.opacity(0.7))
+                                        .child("· current directory only"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("dir-git-parent-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if show_parent {
+                                accent.opacity(0.65)
+                            } else {
+                                border
+                            })
+                            .bg(if show_parent {
+                                accent.opacity(0.16)
+                            } else {
+                                secondary
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if show_parent { accent } else { fg })
+                            .hover(move |s| s.bg(muted.opacity(0.6)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_parent_git_changes = !this.show_parent_git_changes;
+                                cx.notify();
+                            }))
+                            .child(toggle_text),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(summary_bar)
+            .child(table_header)
+            .child(list)
+            .when_some(parent_footer, |el, bar| el.child(bar))
+            .into_any_element()
+    }
 }
 
 impl Render for DirectoryView {
@@ -2209,6 +3569,14 @@ impl Render for DirectoryView {
         let has_filters = !self.filter_query.trim().is_empty()
             || self.ext_filter.is_some()
             || self.time_filter != TimeFilter::All;
+
+        let scoped_git_count = self.scoped_git_entries().len();
+        let filtered_git_count = if self.mode == DirViewMode::Git {
+            self.filtered_git_entries(now).len()
+        } else {
+            scoped_git_count
+        };
+        let has_git = self.git_status.is_some();
 
         let mode_pill = |id: &'static str,
                          label: &'static str,
@@ -2312,7 +3680,42 @@ impl Render for DirectoryView {
                                 DirViewMode::Tree,
                                 self.mode == DirViewMode::Tree,
                                 cx,
-                            )),
+                            ))
+                            .when(has_git, |el| {
+                                let git_active = self.mode == DirViewMode::Git;
+                                let git_label = if scoped_git_count > 0 {
+                                    format!("Git · {scoped_git_count}")
+                                } else {
+                                    "Git".to_string()
+                                };
+                                el.child(
+                                    div()
+                                        .id("dir-mode-git")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if git_active {
+                                            secondary
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .border_1()
+                                        .border_color(if git_active {
+                                            border
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .text_color(if git_active { fg } else { muted_fg })
+                                        .hover(move |s| s.bg(muted.opacity(0.5)).text_color(fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mode = DirViewMode::Git;
+                                            this.refresh_git(cx);
+                                        }))
+                                        .child(git_label),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -2323,7 +3726,13 @@ impl Render for DirectoryView {
                     .gap_2()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(if self.mode == DirViewMode::Recent && has_filters {
+                    .child(if self.mode == DirViewMode::Git {
+                        if filtered_git_count != scoped_git_count {
+                            format!("{filtered_git_count} / {scoped_git_count} uncommitted")
+                        } else {
+                            format!("{scoped_git_count} uncommitted")
+                        }
+                    } else if self.mode == DirViewMode::Recent && has_filters {
                         format!("{matched_count} / {total_files} files")
                     } else {
                         format!("{total_files} files")
@@ -2331,20 +3740,11 @@ impl Render for DirectoryView {
                     .child(
                         div()
                             .id("dir-add-workspace-btn")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
+                            .p_1()
                             .rounded_sm()
-                            .border_1()
-                            .border_color(border)
-                            .bg(secondary)
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(fg)
-                            .hover(move |s| s.bg(muted))
+                            .text_color(muted_fg)
+                            .hover(move |s| s.bg(muted.opacity(0.45)).text_color(fg))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(format!(
                                     "Add '{ws_target_label}' as New Workspace"
@@ -2354,8 +3754,7 @@ impl Render for DirectoryView {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(DirViewEvent::AddAsWorkspace(ws_target.clone()));
                             }))
-                            .child(Icon::new(IconName::Plus).size(px(11.0)))
-                            .child("Add Workspace"),
+                            .child(Icon::new(IconName::Plus).size(px(13.0))),
                     )
                     .child(
                         div()
@@ -2684,6 +4083,7 @@ impl Render for DirectoryView {
             DirViewMode::Recent => self.render_recent_view(now, cx),
             DirViewMode::Columns => self.render_columns_view(now, cx),
             DirViewMode::Tree => self.render_tree_view(now, cx),
+            DirViewMode::Git => self.render_git_view(now, cx),
         };
 
         div()
@@ -2794,5 +4194,150 @@ mod tests {
         assert!(u1.starts_with("sapium_winter_branch"));
         assert!(u2.starts_with('…'));
         assert!(u2.ends_with("_1798728134071.jpg"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn parses_git_porcelain_v1_z_and_classifies_staging_states() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"M  src/staged.rs\0");
+        raw.extend_from_slice(b" M src/unstaged.rs\0");
+        raw.extend_from_slice(b"MM src/both.rs\0");
+        raw.extend_from_slice(b"R  src/new_name.rs\0src/old_name.rs\0");
+        raw.extend_from_slice("?? docs/中文说明.md\0".as_bytes());
+        raw.extend_from_slice(b"UU src/conflict.rs\0");
+
+        let items = parse_porcelain_v1_z(&raw);
+        assert_eq!(items.len(), 6);
+        assert_eq!(
+            classify_git_stage(items[0].index_code, items[0].worktree_code),
+            GitStageKind::Staged
+        );
+        assert_eq!(
+            classify_git_stage(items[1].index_code, items[1].worktree_code),
+            GitStageKind::Unstaged
+        );
+        assert_eq!(
+            classify_git_stage(items[2].index_code, items[2].worktree_code),
+            GitStageKind::PartiallyStaged
+        );
+        assert_eq!(items[3].repo_rel_path, "src/new_name.rs");
+        assert_eq!(items[3].orig_repo_rel_path.as_deref(), Some("src/old_name.rs"));
+        assert_eq!(items[4].repo_rel_path, "docs/中文说明.md");
+        assert_eq!(
+            classify_git_stage(items[4].index_code, items[4].worktree_code),
+            GitStageKind::Untracked
+        );
+        assert_eq!(
+            classify_git_stage(items[5].index_code, items[5].worktree_code),
+            GitStageKind::Conflict
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn parses_git_numstat_z_regular_binary_and_renames() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"12\t3\tsrc/main.rs\0");
+        raw.extend_from_slice(b"-\t-\tassets/icon.png\0");
+        raw.extend_from_slice(b"4\t1\t\0src/old.rs\0src/new.rs\0");
+
+        let stats = parse_numstat_z(&raw);
+        assert_eq!(
+            stats.get("src/main.rs"),
+            Some(&DiffStat {
+                added: 12,
+                deleted: 3,
+                is_binary: false,
+            })
+        );
+        assert_eq!(
+            stats.get("assets/icon.png"),
+            Some(&DiffStat {
+                added: 0,
+                deleted: 0,
+                is_binary: true,
+            })
+        );
+        assert_eq!(
+            stats.get("src/new.rs"),
+            Some(&DiffStat {
+                added: 4,
+                deleted: 1,
+                is_binary: false,
+            })
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn probes_git_repo_ignoring_child_git_and_scoping_parent_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "sapium-git-view-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("child_repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-C"])
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+
+        fs::write(repo.join("root.txt"), "line1\nline2\n").unwrap();
+        fs::write(sub.join("inside.txt"), "a\nb\nc\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Create staged change at repo root and unstaged + untracked changes inside `sub/`
+        fs::write(repo.join("root.txt"), "line1\nline2\nline3\n").unwrap();
+        run_git(&["add", "root.txt"]);
+        fs::write(sub.join("inside.txt"), "a\nb_mod\nc\nd\n").unwrap();
+        fs::write(sub.join("fresh.txt"), "x\ny\n").unwrap();
+
+        // 1. Parent non-git folder containing a child git repo -> must return None!
+        assert!(probe_git_repo_status(&base).is_none());
+
+        // 2. Repo root itself -> has_parent_repo == false, all 3 entries are local.
+        let at_root = probe_git_repo_status(&repo).expect("repo root status");
+        assert!(!at_root.has_parent_repo);
+        assert_eq!(at_root.entries.len(), 3);
+        assert!(at_root.entries.iter().all(|e| e.local_rel_path.is_some()));
+
+        // 3. Subdirectory inside parent repo -> has_parent_repo == true, only 2 entries are local.
+        let at_sub = probe_git_repo_status(&sub).expect("sub dir status");
+        assert!(at_sub.has_parent_repo);
+        assert_eq!(at_sub.entries.len(), 3);
+        let local_entries: Vec<&GitChangeEntry> = at_sub
+            .entries
+            .iter()
+            .filter(|e| e.local_rel_path.is_some())
+            .collect();
+        assert_eq!(local_entries.len(), 2);
+        let inside = local_entries
+            .iter()
+            .find(|e| e.local_rel_path.as_deref() == Some("inside.txt"))
+            .expect("inside.txt");
+        assert_eq!(inside.stage_kind, GitStageKind::Unstaged);
+        assert_eq!(inside.total_added, 2);
+        assert_eq!(inside.total_deleted, 1);
+
+        let fresh = local_entries
+            .iter()
+            .find(|e| e.local_rel_path.as_deref() == Some("fresh.txt"))
+            .expect("fresh.txt");
+        assert_eq!(fresh.stage_kind, GitStageKind::Untracked);
+        assert_eq!(fresh.total_added, 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

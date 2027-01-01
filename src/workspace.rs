@@ -1457,6 +1457,7 @@ impl Workspace {
                 query,
                 dotfiles,
                 clear,
+                git_parent,
             } => {
                 let target = path
                     .map(PathBuf::from)
@@ -1476,6 +1477,9 @@ impl Workspace {
                             if let Some(show) = dotfiles {
                                 view.set_dotfiles(show, cx);
                             }
+                            if let Some(show_parent) = git_parent {
+                                view.set_show_parent_git_changes(show_parent, cx);
+                            }
                             if let Some(m) = mode.as_deref() {
                                 match m.to_ascii_lowercase().as_str() {
                                     "recent" => view.set_mode(DirViewMode::Recent, cx),
@@ -1483,9 +1487,20 @@ impl Workspace {
                                         view.set_mode(DirViewMode::Columns, cx)
                                     }
                                     "tree" => view.set_mode(DirViewMode::Tree, cx),
+                                    "git" => {
+                                        view.refresh_git(cx);
+                                        if view.has_git_repo() {
+                                            view.set_mode(DirViewMode::Git, cx);
+                                        } else {
+                                            err_msg = Some(
+                                                "Current directory is not inside a Git repository"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
                                     other => {
                                         err_msg = Some(format!(
-                                            "Unknown directory view mode '{other}' (expected recent, columns, or tree)"
+                                            "Unknown directory view mode '{other}' (expected recent, columns, tree, or git)"
                                         ));
                                     }
                                 }
@@ -2165,6 +2180,17 @@ impl Workspace {
         .detach();
     }
 
+    fn refresh_open_dir_git_views(&mut self, cx: &mut Context<Self>) {
+        let dir_views: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.dir_viewer.clone())
+            .collect();
+        for dv in dir_views {
+            dv.update(cx, |v, cx| v.refresh_git(cx));
+        }
+    }
+
     fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = false;
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
@@ -2182,6 +2208,7 @@ impl Workspace {
                     let (mtime, len) = file_disk_stamp(&path);
                     tab.disk_mtime = mtime;
                     tab.disk_len = len;
+                    self.refresh_open_dir_git_views(cx);
                     self.set_status(format!("Saved {}", path.display()), cx);
                 }
                 Err(err) => {
@@ -2219,6 +2246,7 @@ impl Workspace {
                                                 .to_string()
                                                 .into();
                                             tab.path = Some(path.clone());
+                                            this.refresh_open_dir_git_views(cx);
                                             this.set_status(format!("Saved {}", path.display()), cx);
                                         }
                                         Err(err) => {
@@ -3180,6 +3208,7 @@ impl Workspace {
             self.ai_models_rx = None;
         }
 
+        let mut any_task_finished = false;
         for task in &mut self.tasks {
             let mut task_changed = false;
 
@@ -3202,6 +3231,7 @@ impl Workspace {
                     task.live_status = None;
                     task.status = TaskStatus::Done(code);
                     task_changed = true;
+                    any_task_finished = true;
                 }
             }
 
@@ -3244,6 +3274,7 @@ impl Workspace {
                         format!("Task #{} exited ({code})", task.id)
                     });
                     task_changed = true;
+                    any_task_finished = true;
                 }
             }
 
@@ -3253,6 +3284,10 @@ impl Workspace {
                     sync_tabs.push((tid, task.to_markdown_document()));
                 }
             }
+        }
+
+        if any_task_finished {
+            self.refresh_open_dir_git_views(cx);
         }
 
         for (tid, full_text) in sync_tabs {

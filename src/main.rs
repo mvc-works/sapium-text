@@ -179,7 +179,7 @@ enum DirAction {
     View {
         /// Directory path (defaults to active Workspace root)
         path: Option<PathBuf>,
-        /// Switch view mode: recent, columns, or tree
+        /// Switch view mode: recent, columns, tree, or git
         #[arg(long)]
         mode: Option<String>,
         /// Apply a structured Cirru query live, e.g. 'filter (type video) (within 1d) (sort mtime desc)'
@@ -188,6 +188,9 @@ enum DirAction {
         /// Toggle dotfiles visibility (true/false)
         #[arg(long)]
         dotfiles: Option<bool>,
+        /// Toggle showing parent Git repository changes in Git view (true/false)
+        #[arg(long)]
+        git_parent: Option<bool>,
         /// Clear all active filters and queries
         #[arg(long)]
         clear: bool,
@@ -814,6 +817,7 @@ fn run_dir_command(action: DirAction) -> anyhow::Result<()> {
             mode,
             query,
             dotfiles,
+            git_parent,
             clear,
             json,
         } => {
@@ -828,6 +832,7 @@ fn run_dir_command(action: DirAction) -> anyhow::Result<()> {
                 query,
                 dotfiles,
                 clear,
+                git_parent,
             })?;
             print_dir_view_response(resp, json)
         }
@@ -859,6 +864,22 @@ fn print_dir_view_response(resp: IpcResponse, as_json: bool) -> anyhow::Result<(
                 "dir view: {}  mode={}  cirru={}  matched={}/{}  {}",
                 dv.ref_id, dv.mode, dv.cirru_mode, dv.matched_count, dv.total_files, dv.root_dir
             );
+            if dv.has_git {
+                let branch = dv.git_branch.as_deref().unwrap_or("HEAD");
+                let scope = if dv.git_has_parent_repo {
+                    if dv.git_show_parent {
+                        "repo (with parent)"
+                    } else {
+                        "current dir only"
+                    }
+                } else {
+                    "repo root"
+                };
+                println!(
+                    "git: branch={branch}  uncommitted={}  scope={scope}",
+                    dv.git_uncommitted_count
+                );
+            }
             if !dv.query.is_empty() {
                 println!("query: {}", dv.query);
             }

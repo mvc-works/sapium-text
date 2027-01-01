@@ -61,6 +61,8 @@ pub enum IpcRequest {
         query: Option<String>,
         dotfiles: Option<bool>,
         clear: bool,
+        #[serde(default)]
+        git_parent: Option<bool>,
     },
     DirViewStatus,
     DirViewOpen {
@@ -214,6 +216,18 @@ pub struct DirViewStatusDto {
     pub selected_path: Option<String>,
     pub total_files: usize,
     pub matched_count: usize,
+    #[serde(default)]
+    pub has_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_repo_root: Option<String>,
+    #[serde(default)]
+    pub git_has_parent_repo: bool,
+    #[serde(default)]
+    pub git_show_parent: bool,
+    #[serde(default)]
+    pub git_uncommitted_count: usize,
     pub entries: Vec<crate::dir_query::QueryEntryDto>,
 }
 
