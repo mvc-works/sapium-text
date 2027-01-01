@@ -73,7 +73,7 @@ pub fn scan_dir_tree(root: &Path, max_top: usize, max_children: usize) -> DirTre
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') {
+            if name.starts_with('.') && name != ".env" && !name.starts_with(".env.") {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {

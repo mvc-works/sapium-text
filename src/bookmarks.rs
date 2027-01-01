@@ -35,8 +35,16 @@ impl DirectoryBookmarks {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
+            let mut deduped = Vec::with_capacity(parsed.pinned.len());
+            for p in parsed.pinned {
+                let canon = fs::canonicalize(&p).unwrap_or(p);
+                if !deduped.contains(&canon) {
+                    deduped.push(canon);
+                }
+            }
+            parsed.pinned = deduped;
             return parsed;
         }
         Self::default()
@@ -80,7 +88,10 @@ impl DirectoryBookmarks {
     }
 
     pub fn remove_pin(&mut self, dir: &Path) {
-        self.pinned.retain(|p| p != dir);
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.pinned.retain(|p| {
+            p != dir && fs::canonicalize(p).unwrap_or_else(|_| p.clone()) != canonical
+        });
         self.save();
     }
 }
@@ -103,4 +114,31 @@ pub fn dir_basename(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .unwrap_or_else(|| short_dir_label(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_pin_matches_canonical_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sapium-bm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let canon = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+
+        let mut bm = DirectoryBookmarks::default();
+        bm.pinned.push(canon.clone());
+        assert!(bm.is_pinned(&tmp));
+
+        // Remove using non-canonicalized path (`tmp`)
+        bm.pinned.retain(|p| {
+            p != &tmp && fs::canonicalize(p).unwrap_or_else(|_| p.clone()) != canon
+        });
+        assert!(!bm.is_pinned(&tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
